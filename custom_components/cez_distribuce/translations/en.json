@@ -65,6 +65,7 @@
         "description": "Choose which features and sensors to enable for this supply point. You can change this anytime in Configure.",
         "data": {
           "price_vt": "Electricity price (CZK/kWh)",
+          "price_production": "Grid feed-in price (CZK/kWh)",
           "enable_readings": "Meter readings",
           "enable_outages": "Outages & faults",
           "enable_pnd": "Hourly data & consumption (PND)",
@@ -72,10 +73,11 @@
         },
         "data_description": {
           "price_vt": "Total price per 1 kWh (including distribution and VAT).",
+          "price_production": "Optional compensation price per 1 kWh exported to the grid (used when Prices & costs is enabled for PV/generation).",
           "enable_readings": "Meter registers, total consumption and meter estimate (main device).",
           "enable_outages": "Binary sensor for planned outages and grid faults (main device).",
           "enable_pnd": "15-min/hourly data from Proud app, Energy statistics, monthly and daily consumption / feed-in.",
-          "enable_costs": "Current electricity price, monthly costs and cost statistics (Prices & costs sub-device)."
+          "enable_costs": "Current electricity price, monthly costs / feed-in compensation and cost statistics."
         },
         "sections": {
           "features": {
@@ -132,11 +134,13 @@
     "step": {
       "init": {
         "title": "Features, tariff and electricity prices",
-        "description": "Configure active integration features, HDO signal and electricity prices. Disabled features skip their API calls and their entities and empty sub-devices are automatically removed. The integration reloads after saving.{signals_overview}",
+        "description": "Configure active integration features, HDO signal, electricity prices and optional price schedule effective date. Disabled features skip their API calls and their entities and empty sub-devices are automatically removed. The integration reloads after saving.{signals_overview}{price_schedule_overview}",
         "data": {
           "hdo_signal": "HDO signal code",
           "price_vt": "High tariff price (CZK/kWh)",
           "price_nt": "Low tariff price (CZK/kWh)",
+          "price_production": "Grid feed-in price (CZK/kWh)",
+          "price_valid_from": "Price effective from (optional)",
           "enable_hdo": "HDO & tariffs",
           "enable_readings": "Meter readings",
           "enable_outages": "Outages & faults",
@@ -145,13 +149,15 @@
         },
         "data_description": {
           "hdo_signal": "HDO signal code from your contract or matched by the schedule overview above.",
-          "price_vt": "Total price per 1 kWh in high tariff (including distribution and VAT).",
+          "price_vt": "Total price per 1 kWh in high tariff (or single tariff), including distribution and VAT.",
           "price_nt": "Total price per 1 kWh in low tariff (including distribution and VAT).",
+          "price_production": "Compensation price per 1 kWh returned to the grid (creates the production_cost Energy statistic when Prices & costs is enabled).",
+          "price_valid_from": "Optional date (YYYY-MM-DD) from which the entered prices apply. Previous prices are automatically kept for earlier history.",
           "enable_hdo": "HDO state, daily schedule, start/end times and NT/VT binary sensors (HDO sub-device).",
           "enable_readings": "VT/NT meter registers, total consumption and meter estimate (main device).",
           "enable_outages": "Binary sensor for planned outages and grid faults (main device).",
-          "enable_pnd": "15-min/hourly data from Proud app, Energy statistics, monthly and daily consumption (Consumption sub-device).",
-          "enable_costs": "Current electricity price, monthly costs and cost statistics (Prices & costs sub-device)."
+          "enable_pnd": "15-min/hourly data from Proud app, Energy statistics, monthly and daily consumption / feed-in.",
+          "enable_costs": "Current electricity price, monthly costs / feed-in compensation and cost statistics."
         },
         "sections": {
           "features": {
@@ -176,25 +182,38 @@
       }
     },
     "error": {
-      "no_features_enabled": "At least one integration feature must remain enabled."
+      "no_features_enabled": "At least one integration feature must remain enabled.",
+      "invalid_price_date": "Enter a valid price effective date in YYYY-MM-DD format."
     }
   },
   "services": {
     "recalculate_statistics": {
       "name": "Recalculate statistics",
-      "description": "Recalculate VT/NT consumption and cost long-term statistics for the last N days (e.g. after changing electricity prices or HDO signal).",
+      "description": "Recalculate VT/NT consumption, costs, or feed-in compensation long-term statistics for the last N days or a specific calendar range (admin only).",
       "fields": {
         "ean": {
           "name": "EAN",
-          "description": "Optional 18-digit EAN of a specific supply point. Leave empty to recalculate all configured consumption supply points."
+          "description": "Optional 18-digit EAN of a specific supply point. Leave empty to recalculate all consumption supply points (and production points with compensation enabled)."
         },
         "days": {
           "name": "Days",
-          "description": "Number of days backwards to recalculate (1 to 1095)."
+          "description": "Number of days backwards to recalculate (1 to 1095). Do not combine with start_date / end_date."
+        },
+        "start_date": {
+          "name": "Start date",
+          "description": "Optional start calendar date (inclusive) for exact range recalculation. Must be provided together with end_date."
+        },
+        "end_date": {
+          "name": "End date",
+          "description": "Optional end calendar date (inclusive) for exact range recalculation. Must be provided together with start_date."
         },
         "recalculate_costs_only": {
           "name": "Recalculate costs only",
-          "description": "Only recalculate cost statistics (cost_vt, cost_nt, cost_total) from existing VT/NT statistics without re-fetching data from ČEZ MEPAS."
+          "description": "Only recalculate cost / compensation statistics from existing energy statistics without re-fetching data from ČEZ MEPAS."
+        },
+        "dry_run": {
+          "name": "Preview only (dry run)",
+          "description": "When enabled, returns the recalculation summary without writing anything to the Recorder database."
         }
       }
     }

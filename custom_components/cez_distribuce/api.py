@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import secrets
+import time
 import urllib.parse
 import uuid
 from typing import Any
@@ -27,6 +28,7 @@ if __package__:
         MEPAS_CLIENT_ID,
         MEPAS_LOGIN_REDIRECT_URI,
         MEPAS_SCOPE,
+        MEPAS_TOKEN_EXPIRY_MARGIN_SECONDS,
         MEPAS_TOKEN_URL,
     )
 else:
@@ -39,6 +41,7 @@ else:
         MEPAS_CLIENT_ID,
         MEPAS_LOGIN_REDIRECT_URI,
         MEPAS_SCOPE,
+        MEPAS_TOKEN_EXPIRY_MARGIN_SECONDS,
         MEPAS_TOKEN_URL,
     )
 
@@ -334,6 +337,21 @@ def _make_pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
+def _decode_jwt_claims(token: str) -> dict[str, Any]:
+    """Bezpečně dekóduje payload JWT bez ověření podpisu (jen pro čtení `exp`)."""
+    parts = str(token or "").split(".")
+    if len(parts) < 2 or not parts[1]:
+        return {}
+    payload = parts[1]
+    padded = payload + "=" * (-len(payload) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        parsed = json.loads(decoded.decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 class CezDistribuceApiClient:
     """Async klient pro ČEZ Distribuce REST API."""
 
@@ -402,10 +420,10 @@ class CezDistribuceApiClient:
         self._mepas_generation = 0
 
         # MEPAS/AWS Gateway (appka Proud) - hodinová/15min spotřeba.
-        # Token má krátkou platnost (JWT s 'exp'), obnovuje se přes
-        # login_mepas() při každém volání get_pnd_* metod, které selžou
-        # na neplatný/chybějící token.
+        # Token má krátkou platnost (JWT s 'exp' / 'expires_in'); hlídáme ji
+        # proaktivně i s fallbackem na re-login při HTTP 401/403.
         self._mepas_access_token: str | None = None
+        self._mepas_token_expires_at: float | None = None
         self._mepas_installation_id = uuid.uuid4().hex[:16]
 
     def _make_connector(self) -> Any:
@@ -989,25 +1007,51 @@ class CezDistribuceApiClient:
             ) as resp:
                 data = await self._read_json_response(resp, MEPAS_TOKEN_URL)
 
+        token_body = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else (data if isinstance(data, dict) else {})
         self._mepas_access_token = (
-            data.get("accessToken")
-            or data.get("access_token")
-            or (data.get("data") or {}).get("accessToken")
+            token_body.get("accessToken")
+            or token_body.get("access_token")
         )
         if not self._mepas_access_token:
             raise CezAuthError(f"MEPAS token exchange nevrátil accessToken: {data}")
 
+        expires_in = token_body.get("expiresIn") or token_body.get("expires_in")
+        exp_claim = _decode_jwt_claims(self._mepas_access_token).get("exp")
+        if expires_in is not None:
+            try:
+                self._mepas_token_expires_at = time.time() + float(expires_in)
+            except (TypeError, ValueError):
+                self._mepas_token_expires_at = (
+                    float(exp_claim) if isinstance(exp_claim, (int, float)) else None
+                )
+        elif isinstance(exp_claim, (int, float)):
+            self._mepas_token_expires_at = float(exp_claim)
+        else:
+            self._mepas_token_expires_at = None
+
         self._mepas_generation += 1
-        _LOGGER.debug("MEPAS přihlášení OK.")
+        _LOGGER.debug(
+            "MEPAS přihlášení OK (platnost sledována=%s).",
+            self._mepas_token_expires_at is not None,
+        )
+
+    def _mepas_token_valid(self) -> bool:
+        """True, pokud máme MEPAS access token a ještě nevypršel (včetně rezervy)."""
+        if not self._mepas_access_token:
+            return False
+        if self._mepas_token_expires_at is None:
+            return True
+        return time.time() < self._mepas_token_expires_at - MEPAS_TOKEN_EXPIRY_MARGIN_SECONDS
 
     async def _ensure_mepas_token(self, *, failed_generation: int | None = None) -> None:
         """Získá nebo obnoví MEPAS token bezpečně vůči souběžným požadavkům."""
         async with self._mepas_login_lock:
-            if failed_generation is None and self._mepas_access_token:
+            if failed_generation is None and self._mepas_token_valid():
                 return
             if failed_generation is not None and self._mepas_generation != failed_generation:
                 return
             self._mepas_access_token = None
+            self._mepas_token_expires_at = None
             await self.login_mepas()
 
     def _mepas_headers(self, *, is_post: bool = False) -> dict[str, str]:
@@ -1040,7 +1084,7 @@ class CezDistribuceApiClient:
         last_body: str = ""
 
         for attempt in range(LOGIN_RETRIES):
-            if not self._mepas_access_token:
+            if not self._mepas_token_valid():
                 await self._ensure_mepas_token()
 
             token_gen = self._mepas_generation
@@ -1074,6 +1118,7 @@ class CezDistribuceApiClient:
                     await self._ensure_mepas_token(failed_generation=token_gen)
                 else:
                     self._mepas_access_token = None
+                    self._mepas_token_expires_at = None
                 continue
 
             if status >= 400:

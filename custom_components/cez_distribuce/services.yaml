@@ -1,28 +1,46 @@
 recalculate_statistics:
   name: Recalculate statistics
-  description: Recalculate VT/NT consumption and cost long-term statistics for the last N days (e.g. after changing electricity prices or HDO signal).
+  description: Recalculate VT/NT consumption, costs, or feed-in compensation long-term statistics for the last N days or a specific calendar range (admin only).
   fields:
     ean:
       name: EAN
-      description: Optional 18-digit EAN of a specific supply point. Leave empty to recalculate all configured consumption supply points.
+      description: Optional 18-digit EAN of a specific supply point. Leave empty to recalculate all consumption supply points (and production points with compensation enabled).
       required: false
       example: "859182400100000000"
       selector:
         text:
     days:
       name: Days
-      description: Number of days backwards to recalculate (1 to 1095).
+      description: Number of days backwards to recalculate (1 to 1095). Do not combine with start_date / end_date.
       required: false
-      default: 30
       selector:
         number:
           min: 1
           max: 1095
           mode: box
           unit_of_measurement: d
+    start_date:
+      name: Start date
+      description: Optional start calendar date (inclusive) for exact range recalculation. Must be provided together with end_date.
+      required: false
+      selector:
+        date:
+    end_date:
+      name: End date
+      description: Optional end calendar date (inclusive) for exact range recalculation. Must be provided together with start_date.
+      required: false
+      selector:
+        date:
     recalculate_costs_only:
       name: Recalculate costs only
-      description: Only recalculate cost statistics (cost_vt, cost_nt, cost_total) from existing VT/NT statistics without downloading data from ČEZ MEPAS again.
+      description: Only recalculate cost / compensation statistics from existing energy statistics without re-fetching data from ČEZ MEPAS.
+      required: false
+      default: false
+      selector:
+        boolean:
+    dry_run:
+      name: Preview only (dry run)
+      description: When enabled, computes and returns the recalculation summary without writing anything to the Home Assistant Recorder database.
       required: false
       default: false
       selector:

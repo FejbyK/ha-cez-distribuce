@@ -45,6 +45,8 @@ from .const import (
     STATISTIC_COST_NT,
     STATISTIC_COST_TOTAL,
     STATISTIC_COST_VT,
+    STATISTIC_PRODUCTION,
+    STATISTIC_PRODUCTION_COST,
 )
 from .coordinator import CezDistribuceCoordinator
 
@@ -120,7 +122,23 @@ async def async_setup_entry(
         # entit, aby nezůstaly viset jako "nedostupné".
         _remove_stale_production_reading_entities(hass, ean)
         if coordinator.enable_pnd:
-            entities.append(CezTotalProductionSensor(coordinator, entry, ean))
+            entities.extend(
+                [
+                    CezTotalProductionSensor(coordinator, entry, ean),
+                    CezMonthlyConsumptionSensor(
+                        coordinator, entry, ean, is_production=True
+                    ),
+                    CezLastDayConsumptionSensor(
+                        coordinator, entry, ean, is_production=True
+                    ),
+                ]
+            )
+            if coordinator.enable_costs:
+                entities.append(
+                    CezMonthlyCostSensor(
+                        coordinator, entry, ean, is_production=True
+                    )
+                )
     else:
         signals_data = (coordinator.data or {}).get(DATA_SIGNALS)
         is_single_tariff = (
@@ -226,6 +244,9 @@ def _remove_disabled_sensor_entities(
         f"{ean}_last_day_consumption_vt",
         f"{ean}_last_day_consumption_nt",
         f"{ean}_total_production",
+        f"{ean}_monthly_production",
+        f"{ean}_last_day_production",
+        f"{ean}_monthly_production_cost",
         f"{ean}_consumption_data_until",
         f"{ean}_production_data_until",
     )
@@ -352,21 +373,29 @@ class CezCurrentPriceSensor(CezTimeAwareSensor):
         signals_data = (self.coordinator.data or {}).get(DATA_SIGNALS)
         return isinstance(signals_data, dict) and not (signals_data.get("signals") or [])
 
+    def _active_prices(self) -> tuple[float, float]:
+        if self.coordinator.price_schedule:
+            p_vt, p_nt, _ = self.coordinator.effective_prices_for(_local_today())
+            return p_vt, p_nt
+        return self._price_vt, self._price_nt
+
     @property
     def native_value(self) -> float | None:
+        price_vt, price_nt = self._active_prices()
         windows = _get_nt_windows_around_now(self.coordinator.data, self._hdo_signal)
         if windows is None:
             if self._is_single_tariff():
-                return self._price_vt
+                return price_vt
             return None
 
         hdo_state = _current_hdo_state_from_windows(windows)
         if hdo_state == HDO_STATE_NT:
-            return self._price_nt
-        return self._price_vt
+            return price_nt
+        return price_vt
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
+        price_vt, price_nt = self._active_prices()
         windows = _get_nt_windows_around_now(self.coordinator.data, self._hdo_signal)
         if windows is not None:
             hdo_state = _current_hdo_state_from_windows(windows)
@@ -377,8 +406,8 @@ class CezCurrentPriceSensor(CezTimeAwareSensor):
 
         return {
             "stav_hdo": hdo_state,
-            "cena_vt": self._price_vt,
-            "cena_nt": self._price_nt,
+            "cena_vt": price_vt,
+            "cena_nt": price_nt,
         }
 
 
@@ -797,9 +826,23 @@ class CezMonthlyConsumptionSensor(CoordinatorEntity[CezDistribuceCoordinator], S
         entry: ConfigEntry,
         ean: str,
         tariff: str | None = None,
+        *,
+        is_production: bool = False,
     ) -> None:
         super().__init__(coordinator)
         self._tariff = tariff
+        self._is_production = is_production
+        if is_production:
+            self._value_key = "total_kwh"
+            self._cost_key = "cost_total"
+            self._prev_value_key = "prev_total_kwh"
+            self._prev_cost_key = "prev_cost_total"
+            self._stat_suffix = STATISTIC_PRODUCTION
+            self._attr_unique_id = f"{ean}_monthly_production"
+            self._attr_name = "Měsíční dodávka do sítě"
+            self._attr_icon = "mdi:transmission-tower-import"
+            self._attr_device_info = _device_info(entry, ean)
+            return
         if tariff == HDO_STATE_VT:
             self._value_key = "vt_kwh"
             self._cost_key = "cost_vt"
@@ -855,19 +898,28 @@ class CezMonthlyConsumptionSensor(CoordinatorEntity[CezDistribuceCoordinator], S
             "pocet_hodin": monthly["hours"],
             "statistic_id": self.coordinator.statistic_id_for(self._stat_suffix),
         }
-        if self._tariff is None:
+        if monthly.get("expected_hours") is not None:
+            attrs["ocekavany_pocet_hodin"] = monthly["expected_hours"]
+            attrs["kompletni"] = bool(monthly.get("complete"))
+        if not self._is_production and self._tariff is None:
             if monthly.get("vt_kwh") is not None:
                 attrs["vt_kwh"] = monthly["vt_kwh"]
             if monthly.get("nt_kwh") is not None:
                 attrs["nt_kwh"] = monthly["nt_kwh"]
         if monthly.get(self._cost_key) is not None:
-            attrs["naklady_mesic"] = monthly[self._cost_key]
+            cost_attr = "kompenzace_mesic" if self._is_production else "naklady_mesic"
+            attrs[cost_attr] = monthly[self._cost_key]
             attrs["mena"] = monthly["currency"]
         attrs["minuly_mesic"] = monthly["prev_month"]
         if monthly.get(self._prev_value_key) is not None:
             attrs["minuly_mesic_kwh"] = monthly[self._prev_value_key]
         if monthly.get(self._prev_cost_key) is not None:
-            attrs["minuly_mesic_naklady"] = monthly[self._prev_cost_key]
+            prev_cost_attr = (
+                "minuly_mesic_kompenzace" if self._is_production else "minuly_mesic_naklady"
+            )
+            attrs[prev_cost_attr] = monthly[self._prev_cost_key]
+        if monthly.get("prev_expected_hours") is not None:
+            attrs["minuly_mesic_kompletni"] = bool(monthly.get("prev_complete"))
         return attrs
 
 
@@ -890,9 +942,22 @@ class CezMonthlyCostSensor(CoordinatorEntity[CezDistribuceCoordinator], SensorEn
         entry: ConfigEntry,
         ean: str,
         tariff: str | None = None,
+        *,
+        is_production: bool = False,
     ) -> None:
         super().__init__(coordinator)
         self._tariff = tariff
+        self._is_production = is_production
+        if is_production:
+            self._cost_key = "cost_total"
+            self._energy_key = "total_kwh"
+            self._prev_cost_key = "prev_cost_total"
+            self._stat_suffix = STATISTIC_PRODUCTION_COST
+            self._attr_unique_id = f"{ean}_monthly_production_cost"
+            self._attr_name = "Měsíční kompenzace za dodávku"
+            self._attr_icon = "mdi:cash-plus"
+            self._attr_device_info = _device_info(entry, ean)
+            return
         if tariff == HDO_STATE_VT:
             self._cost_key = "cost_vt"
             self._energy_key = "vt_kwh"
@@ -950,16 +1015,25 @@ class CezMonthlyCostSensor(CoordinatorEntity[CezDistribuceCoordinator], SensorEn
             "pocet_hodin": monthly["hours"],
             "statistic_id": self.coordinator.statistic_id_for(self._stat_suffix),
         }
+        if monthly.get("expected_hours") is not None:
+            attrs["ocekavany_pocet_hodin"] = monthly["expected_hours"]
+            attrs["kompletni"] = bool(monthly.get("complete"))
         if monthly.get(self._energy_key) is not None:
-            attrs["spotreba_kwh"] = monthly[self._energy_key]
-        if self._tariff is None:
+            energy_attr = "dodavka_kwh" if self._is_production else "spotreba_kwh"
+            attrs[energy_attr] = monthly[self._energy_key]
+        if not self._is_production and self._tariff is None:
             if monthly.get("cost_vt") is not None:
                 attrs["naklady_vt"] = monthly["cost_vt"]
             if monthly.get("cost_nt") is not None:
                 attrs["naklady_nt"] = monthly["cost_nt"]
         attrs["minuly_mesic"] = monthly["prev_month"]
         if monthly.get(self._prev_cost_key) is not None:
-            attrs["minuly_mesic_naklady"] = monthly[self._prev_cost_key]
+            prev_cost_attr = (
+                "minuly_mesic_kompenzace" if self._is_production else "minuly_mesic_naklady"
+            )
+            attrs[prev_cost_attr] = monthly[self._prev_cost_key]
+        if monthly.get("prev_expected_hours") is not None:
+            attrs["minuly_mesic_kompletni"] = bool(monthly.get("prev_complete"))
         return attrs
 
 
@@ -983,9 +1057,20 @@ class CezLastDayConsumptionSensor(CoordinatorEntity[CezDistribuceCoordinator], S
         entry: ConfigEntry,
         ean: str,
         tariff: str | None = None,
+        *,
+        is_production: bool = False,
     ) -> None:
         super().__init__(coordinator)
         self._tariff = tariff
+        self._is_production = is_production
+        if is_production:
+            self._value_key = "total_kwh"
+            self._cost_key = "cost_total"
+            self._stat_suffix = STATISTIC_PRODUCTION
+            self._attr_unique_id = f"{ean}_last_day_production"
+            self._attr_name = "Poslední den dodávka do sítě"
+            self._attr_device_info = _device_info(entry, ean)
+            return
         if tariff == HDO_STATE_VT:
             self._value_key = "vt_kwh"
             self._cost_key = "cost_vt"
@@ -1033,13 +1118,17 @@ class CezLastDayConsumptionSensor(CoordinatorEntity[CezDistribuceCoordinator], S
             "pocet_hodin": last_day["hours"],
             "statistic_id": self.coordinator.statistic_id_for(self._stat_suffix),
         }
-        if self._tariff is None:
+        if last_day.get("expected_hours") is not None:
+            attrs["ocekavany_pocet_hodin"] = last_day["expected_hours"]
+            attrs["kompletni"] = bool(last_day.get("complete"))
+        if not self._is_production and self._tariff is None:
             if last_day.get("vt_kwh") is not None:
                 attrs["vt_kwh"] = last_day["vt_kwh"]
             if last_day.get("nt_kwh") is not None:
                 attrs["nt_kwh"] = last_day["nt_kwh"]
         if last_day.get(self._cost_key) is not None:
-            attrs["naklady"] = last_day[self._cost_key]
+            cost_attr = "kompenzace" if self._is_production else "naklady"
+            attrs[cost_attr] = last_day[self._cost_key]
             attrs["mena"] = last_day["currency"]
         return attrs
 

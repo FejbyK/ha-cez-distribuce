@@ -65,6 +65,7 @@
         "description": "Zvolte, které funkce a senzory má integrace pro toto odběrné místo aktivovat. Nastavení lze kdykoliv změnit přes Konfigurovat.",
         "data": {
           "price_vt": "Cena elektřiny (Kč/kWh)",
+          "price_production": "Cena za dodávku do sítě (Kč/kWh)",
           "enable_readings": "Odečty elektroměru",
           "enable_outages": "Poruchy a odstávky",
           "enable_pnd": "Hodinová data a spotřeba (PND)",
@@ -72,10 +73,11 @@
         },
         "data_description": {
           "price_vt": "Celková cena za 1 kWh (včetně distribuce a DPH).",
+          "price_production": "Volitelná výkupní cena za 1 kWh dodanou do sítě (použije se, pokud je u FVE/výroby zapnuta volba Ceny a náklady).",
           "enable_readings": "Stavy elektroměru, celková spotřeba a odhad elektroměru (hlavní zařízení).",
           "enable_outages": "Binární senzor plánovaných odstávek a poruch v síti (hlavní zařízení).",
           "enable_pnd": "15min/hodinová data z aplikace Proud, statistiky Energy, měsíční a denní spotřeba / dodávka.",
-          "enable_costs": "Aktuální cena elektřiny, měsíční náklady a nákladové statistiky (podzařízení Ceny a náklady)."
+          "enable_costs": "Aktuální cena elektřiny, měsíční náklady / kompenzace za dodávku a nákladové statistiky."
         },
         "sections": {
           "features": {
@@ -132,11 +134,13 @@
     "step": {
       "init": {
         "title": "Funkce, tarif a ceny elektřiny",
-        "description": "Nastavení aktivních funkcí integrace, HDO signálu a cen elektřiny. Vypnuté funkce přeskočí své dotazy na API a jejich entity i prázdná podzařízení se automaticky odeberou. Po uložení se integrace znovu načte.{signals_overview}",
+        "description": "Nastavení aktivních funkcí integrace, HDO signálu, cen elektřiny a volitelného data platnosti nového ceníku. Vypnuté funkce přeskočí své dotazy na API a jejich entity i prázdná podzařízení se automaticky odeberou. Po uložení se integrace znovu načte.{signals_overview}{price_schedule_overview}",
         "data": {
           "hdo_signal": "Kód HDO signálu",
           "price_vt": "Cena VT (Kč/kWh)",
           "price_nt": "Cena NT (Kč/kWh)",
+          "price_production": "Cena za dodávku do sítě (Kč/kWh)",
+          "price_valid_from": "Platnost ceny od (volitelné)",
           "enable_hdo": "HDO a tarify",
           "enable_readings": "Odečty elektroměru",
           "enable_outages": "Poruchy a odstávky",
@@ -145,13 +149,15 @@
         },
         "data_description": {
           "hdo_signal": "Kód HDO povelu podle vaší smlouvy nebo podle přehledu časů výše.",
-          "price_vt": "Celková cena za 1 kWh ve vysokém tarifu (včetně distribuce a DPH).",
+          "price_vt": "Celková cena za 1 kWh ve vysokém tarifu (nebo u jednotarifu), včetně distribuce a DPH.",
           "price_nt": "Celková cena za 1 kWh v nízkém tarifu (včetně distribuce a DPH).",
+          "price_production": "Výkupní cena za 1 kWh dodanou do sítě (při zapnutí Ceny a náklady zapisuje statistiku production_cost pro Energy dashboard).",
+          "price_valid_from": "Volitelné datum (RRRR-MM-DD), od kterého zadané ceny platí. Předchozí ceny se automaticky uchovají pro starší historii.",
           "enable_hdo": "Stav HDO, plán spínání, začátky/konce a binární senzory NT/VT (podzařízení HDO a tarify).",
           "enable_readings": "Stavy elektroměru VT/NT, celková spotřeba a odhad elektroměru (hlavní zařízení).",
           "enable_outages": "Binární senzor plánovaných odstávek a poruch v síti (hlavní zařízení).",
-          "enable_pnd": "15min/hodinová data z aplikace Proud, statistiky Energy, měsíční a denní spotřeba (podzařízení Spotřeba).",
-          "enable_costs": "Aktuální cena elektřiny, měsíční náklady a nákladové statistiky (podzařízení Ceny a náklady)."
+          "enable_pnd": "15min/hodinová data z aplikace Proud, statistiky Energy, měsíční a denní spotřeba / dodávka.",
+          "enable_costs": "Aktuální cena elektřiny, měsíční náklady / kompenzace za dodávku a nákladové statistiky."
         },
         "sections": {
           "features": {
@@ -176,25 +182,38 @@
       }
     },
     "error": {
-      "no_features_enabled": "Musí zůstat zapnutá alespoň jedna funkce integrace."
+      "no_features_enabled": "Musí zůstat zapnutá alespoň jedna funkce integrace.",
+      "invalid_price_date": "Zadejte platné datum platnosti ceny ve formátu RRRR-MM-DD."
     }
   },
   "services": {
     "recalculate_statistics": {
       "name": "Přepočítat statistiky",
-      "description": "Zpětně přepočítá statistiky VT/NT spotřeby a nákladů za posledních N dní (např. po změně ceny elektřiny nebo HDO signálu).",
+      "description": "Zpětně přepočítá statistiky VT/NT spotřeby, nákladů nebo kompenzace za dodávku za posledních N dní či zvolené kalendářové období (pouze pro správce).",
       "fields": {
         "ean": {
           "name": "EAN",
-          "description": "Volitelný 18místný EAN konkrétního odběrného místa. Prázdné = přepočítat všechna spotřební odběrná místa."
+          "description": "Volitelný 18místný EAN konkrétního odběrného místa. Prázdné = všechna spotřební odběrná místa (a výrobní místa se zapnutou kompenzací)."
         },
         "days": {
           "name": "Počet dní",
-          "description": "Kolik dní zpět přepočítat (1 až 1095)."
+          "description": "Kolik dní zpět přepočítat (1 až 1095). Nekombinujte se start_date / end_date."
+        },
+        "start_date": {
+          "name": "Datum od",
+          "description": "Volitelné počáteční kalendářové datum (včetně) pro přesné období. Vyplňte společně s Datum do."
+        },
+        "end_date": {
+          "name": "Datum do",
+          "description": "Volitelné koncové kalendářové datum (včetně) pro přesné období. Vyplňte společně s Datum od."
         },
         "recalculate_costs_only": {
           "name": "Přepočítat pouze náklady",
-          "description": "Přepočítá jen nákladové statistiky (cost_vt, cost_nt, cost_total) z existujících statistik VT/NT bez nového stahování dat z ČEZ MEPAS."
+          "description": "Přepočítá jen nákladové / kompenzační statistiky z existujících energetických statistik bez nového stahování dat z ČEZ MEPAS."
+        },
+        "dry_run": {
+          "name": "Pouze náhled (dry run)",
+          "description": "Vrátí přehled přepočtu bez jakéhokoliv zápisu do databáze Recorderu."
         }
       }
     }

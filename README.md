@@ -38,7 +38,7 @@
     </td>
     <td width="50%" valign="top">
       <strong>FVE a mikrozdroje</strong><br />
-      Samostatná statistika dodávky do sítě bez zbytečných HDO senzorů. U jednotarifu se HDO entity skryjí automaticky.
+      Dodávka do sítě (celkem, měsíčně, poslední den), volitelná kompenzace za přetoky do Energy dashboardu a automatické skrytí HDO u jednotarifu.
     </td>
   </tr>
   <tr>
@@ -76,7 +76,7 @@
 - **Ruční instalace**: zkopírujte složku `custom_components/cez_distribuce` do `config/custom_components/` a restartujte Home Assistant.
 - **Přihlášení**: funguje e-mail a heslo portálu [dip.cezdistribuce.cz](https://dip.cezdistribuce.cz/) (přihlášení přes Google/Apple není podporováno).
 - **Více odběrných míst**: každé OM (EAN) přidejte jako další položku přes **Přidat položku**.
-- **Změna cen VT/NT nebo HDO signálu**: kdykoliv přes **Konfigurovat** u dané položky (integrace se sama znovu načte).
+- **Změna cen VT/NT, výkupní ceny nebo HDO signálu**: kdykoliv přes **Konfigurovat** u dané položky (včetně volitelného data platnosti nového ceníku; integrace se sama znovu načte).
 - **Změna hesla**: přes **⋮ → Překonfigurovat** (nebo automaticky při výzvě k re-autorizaci).
 
 </details>
@@ -94,6 +94,7 @@
 | `cez_distribuce:<ean>_consumption_nt` | kWh | **Spotřeba ze sítě** – NT *(+ náklady `…_cost_nt`)* |
 | `cez_distribuce:<ean>_consumption` | kWh | **Spotřeba ze sítě** – bez dělení tarifů *(+ `…_cost_total`)* |
 | `cez_distribuce:<ean>_production` | kWh | **Vrácení do sítě** *(jen u FVE / výroby)* |
+| `cez_distribuce:<ean>_production_cost` | měna HA | **Kompenzace za vrácení do sítě** *(volitelně u FVE po zapnutí Ceny a náklady)* |
 
 *(Přesná ID najdete v atributu `statistiky` entity `sensor.hodinova_data_spotreby_k`. Hodinová/15min data vyžadují chytrý elektroměr s dálkovým odečtem.)*
 
@@ -105,14 +106,20 @@ V **Nástroje pro vývojáře → Akce** spusťte:
 ```yaml
 action: cez_distribuce.recalculate_statistics
 data:
+  # buď days, nebo kalendářové rozmezí start_date + end_date:
   days: 30
+  # start_date: "2026-11-01"
+  # end_date: "2026-11-30"
   recalculate_costs_only: true
-  # ean: "859182400100000000"  # volitelné; prázdné = všechna spotřební OM
+  dry_run: true  # nejprve bezpečný náhled bez zápisu do Recorderu
+  # ean: "859182400100000000"  # volitelné
 ```
 
-- `days` (`1`–`1095`, výchozí `30`) – počet dní zpět.
-- `recalculate_costs_only: true` – rychlý přepočet jen nákladů bez volání ČEZ API.
-- `recalculate_costs_only: false` – znovu stáhne 15min profil a přepočítá VT/NT i náklady.
+- Akce je určena **pouze pro správce** a vrací souhrn (počet hodin, spotřebu/dodávku a náklady/kompenzaci).
+- `days` (`1`–`1095`, výchozí `30`) nebo `start_date` + `end_date` – období přepočtu.
+- `recalculate_costs_only: true` – rychlý přepočet jen nákladů / kompenzace (dle cenového kalendáře) bez volání ČEZ API.
+- `recalculate_costs_only: false` – znovu stáhne 15min/hodinový profil a přepočítá VT/NT i náklady.
+- `dry_run: true` – spočítá a vrátí náhled bez zápisu do databáze.
 
 </details>
 
@@ -149,13 +156,14 @@ data:
 | `sensor.posledni_uspesna_aktualizace` / `sensor.hodinova_data_spotreby_k` | Diagnostika | Čas posledního stažení a konec poslední importované hodiny |
 
 > [!NOTE]
-> U potvrzeně **jednotarifních OM** se HDO entity nevytvářejí. U **FVE / výroby** (`typ` `V`, `M`, `B`) se vytváří pouze `sensor.celkova_dodavka_do_site`, `binary_sensor.porucha_odstavka` a diagnostika.
+> U potvrzeně **jednotarifních OM** se HDO entity nevytvářejí. U **FVE / výroby** (`typ` `V`, `M`, `B`) se vytváří `sensor.celkova_dodavka_do_site`, `sensor.mesicni_dodavka_do_site`, `sensor.posledni_den_dodavka_do_site` *(a volitelně `sensor.mesicni_kompenzace_za_dodavku` po zapnutí Ceny a náklady)*, `binary_sensor.porucha_odstavka` a diagnostika. Měsíční a denní senzory obsahují atributy pokrytí `ocekavany_pocet_hodin` a `kompletni`.
 
 </details>
 
 <details>
 <summary>Řešení problémů, intervaly a diagnostika</summary>
 
+- **Diagnostika**: v **Nastavení → Zařízení a služby → ČEZ Distribuce → ⋮ → Stáhnout diagnostiku** lze jedním kliknutím vyexportovat anonymizovaný JSON s konfigurací, stavem koordinátoru, HDO historií a `pnd/status`.
 - **Intervaly**: portál (HDO, odečty, odstávky) každou hodinu; MEPAS po doručení včerejška každé 4 hodiny + denní kontrola děr za 62 dní.
 - **Historie HDO**: integrace ukládá denní plány až 400 dní zpět a počítá přesný poměr minut NT/VT v každé čtvrthodině (včetně DST).
 

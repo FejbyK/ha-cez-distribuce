@@ -38,7 +38,7 @@
     </td>
     <td width="50%" valign="top">
       <strong>PV / solar & micro-generation</strong><br />
-      Dedicated grid feed-in statistics without unnecessary HDO sensors. For single-tariff meters, HDO entities are hidden automatically.
+      Grid feed-in sensors (total, monthly, last day), optional feed-in compensation statistic for the Energy dashboard, and automatic hiding of HDO entities on single-tariff meters.
     </td>
   </tr>
   <tr>
@@ -76,7 +76,7 @@
 - **Manual installation**: copy the `custom_components/cez_distribuce` directory into `config/custom_components/` and restart Home Assistant.
 - **Sign-in**: uses your [dip.cezdistribuce.cz](https://dip.cezdistribuce.cz/) email and password (Google/Apple sign-in is not supported).
 - **Multiple supply points**: add each supply point (EAN) as a separate entry via **Add entry**.
-- **Changing VT/NT prices or HDO signal**: anytime via **Configure** on the entry (the integration reloads automatically).
+- **Changing VT/NT prices, feed-in price, or HDO signal**: anytime via **Configure** on the entry (including an optional effective date for a price schedule; the integration reloads automatically).
 - **Changing password**: via **⋮ → Reconfigure** (or automatically when prompted to re-authenticate).
 
 </details>
@@ -94,6 +94,7 @@
 | `cez_distribuce:<ean>_consumption_nt` | kWh | **Grid consumption** – NT *(+ cost `…_cost_nt`)* |
 | `cez_distribuce:<ean>_consumption` | kWh | **Grid consumption** – combined tariffs *(+ `…_cost_total`)* |
 | `cez_distribuce:<ean>_production` | kWh | **Return to grid** *(PV / generation only)* |
+| `cez_distribuce:<ean>_production_cost` | HA currency | **Return to grid compensation** *(optional for PV when Prices & costs is enabled)* |
 
 *(You can find the exact statistic IDs in the `statistiky` attribute of `sensor.hodinova_data_spotreby_k`. Hourly/15-minute data requires a smart meter with remote readout.)*
 
@@ -105,14 +106,20 @@ In **Developer tools → Actions**, run:
 ```yaml
 action: cez_distribuce.recalculate_statistics
 data:
+  # either days, or calendar range start_date + end_date:
   days: 30
+  # start_date: "2026-11-01"
+  # end_date: "2026-11-30"
   recalculate_costs_only: true
-  # ean: "859182400100000000"  # optional; empty = all consumption supply points
+  dry_run: true  # preview first without writing to Recorder
+  # ean: "859182400100000000"  # optional
 ```
 
-- `days` (`1`–`1095`, default `30`) – number of days backwards to recalculate.
-- `recalculate_costs_only: true` – fast cost-only recalculation without calling the ČEZ API.
-- `recalculate_costs_only: false` – re-downloads the 15-minute profile and recalculates both VT/NT split and costs.
+- Admin-only action returning a summary (hours, energy, and costs/compensation).
+- `days` (`1`–`1095`, default `30`) or `start_date` + `end_date` – recalculation period.
+- `recalculate_costs_only: true` – fast recalculation of costs / compensation (using the price schedule) without calling the ČEZ API.
+- `recalculate_costs_only: false` – re-downloads the 15-minute/hourly profile and recalculates both VT/NT split and costs.
+- `dry_run: true` – returns a preview summary without writing to the database.
 
 </details>
 
@@ -149,13 +156,14 @@ data:
 | `sensor.posledni_uspesna_aktualizace` / `sensor.hodinova_data_spotreby_k` | Diagnostic | Timestamp of last fetch and end of last imported hour |
 
 > [!NOTE]
-> For confirmed **single-tariff supply points**, HDO entities are not created. For **PV / generation** (`typ` `V`, `M`, `B`), only `sensor.celkova_dodavka_do_site`, `binary_sensor.porucha_odstavka`, and diagnostics are created.
+> For confirmed **single-tariff supply points**, HDO entities are not created. For **PV / generation** (`typ` `V`, `M`, `B`), `sensor.celkova_dodavka_do_site`, `sensor.mesicni_dodavka_do_site`, `sensor.posledni_den_dodavka_do_site` *(and optionally `sensor.mesicni_kompenzace_za_dodavku` when Prices & costs is enabled)*, `binary_sensor.porucha_odstavka`, and diagnostics are created. Monthly and daily sensors include `ocekavany_pocet_hodin` and `kompletni` coverage attributes.
 
 </details>
 
 <details>
 <summary>Troubleshooting, polling intervals, and diagnostics</summary>
 
+- **Diagnostics**: use **Settings → Devices & services → ČEZ Distribuce → ⋮ → Download diagnostics** to export a redacted JSON snapshot with config, coordinator state, HDO history summary, and `pnd/status`.
 - **Polling intervals**: portal data (HDO, readings, outages) every hour; MEPAS every 4 hours once yesterday's data is available + daily gap check over the last 62 days.
 - **HDO history**: stores daily switching schedules up to 400 days back and computes exact NT/VT minute ratios for every 15-minute interval (including DST transitions).
 

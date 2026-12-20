@@ -22,6 +22,21 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable
 
+if __package__:
+    from .pricing import normalize_price_schedule, resolve_prices_for_date
+else:
+    import importlib.util as _importlib_util
+    from pathlib import Path as _Path
+
+    _pricing_spec = _importlib_util.spec_from_file_location(
+        "_cez_distribuce_pricing", _Path(__file__).with_name("pricing.py")
+    )
+    assert _pricing_spec and _pricing_spec.loader
+    _pricing_mod = _importlib_util.module_from_spec(_pricing_spec)
+    _pricing_spec.loader.exec_module(_pricing_mod)
+    normalize_price_schedule = _pricing_mod.normalize_price_schedule
+    resolve_prices_for_date = _pricing_mod.resolve_prices_for_date
+
 MINUTES_PER_DAY = 24 * 60
 
 # Kolik dní historie plánů HDO držet v úložišti. Odečty bývají měsíční,
@@ -298,20 +313,35 @@ def calculate_hourly_costs(
     price_vt: float,
     price_nt: float,
     *,
+    price_schedule: Iterable[dict[str, Any]] | None = None,
+    to_local: Any = None,
     precision: int = 4,
 ) -> tuple[dict[datetime, float], dict[datetime, float], dict[datetime, float]]:
     """Spočítá hodinové náklady VT, NT a jejich přesný součet.
 
-    Zaručuje `cost_total[h] == round(cost_vt[h] + cost_nt[h], precision)` bez
+    Pokud je předán `price_schedule`, použije pro každou hodinu cenu platnou
+    k jejímu lokálnímu datu (přes `to_local`). Zaručuje
+    `cost_total[h] == round(cost_vt[h] + cost_nt[h], precision)` bez
     zaokrouhlovacího rozdílu vůči součtu tarifních proudů.
     """
-    p_vt = max(float(price_vt), 0.0)
-    p_nt = max(float(price_nt), 0.0)
+    fallback_vt = max(float(price_vt), 0.0)
+    fallback_nt = max(float(price_nt), 0.0)
+    schedule = normalize_price_schedule(price_schedule) if price_schedule else []
     cost_vt: dict[datetime, float] = {}
     cost_nt: dict[datetime, float] = {}
     cost_total: dict[datetime, float] = {}
 
     for hour_start in sorted(set(hourly_vt) | set(hourly_nt)):
+        if schedule:
+            local_dt = to_local(hour_start) if callable(to_local) else hour_start
+            p_vt, p_nt, _ = resolve_prices_for_date(
+                schedule,
+                local_dt,
+                fallback_vt=fallback_vt,
+                fallback_nt=fallback_nt,
+            )
+        else:
+            p_vt, p_nt = fallback_vt, fallback_nt
         vt_val = round(max(hourly_vt.get(hour_start, 0.0), 0.0) * p_vt, precision)
         nt_val = round(max(hourly_nt.get(hour_start, 0.0), 0.0) * p_nt, precision)
         cost_vt[hour_start] = vt_val
@@ -319,6 +349,35 @@ def calculate_hourly_costs(
         cost_total[hour_start] = round(vt_val + nt_val, precision)
 
     return cost_vt, cost_nt, cost_total
+
+
+def calculate_hourly_production_compensation(
+    hourly_production: dict[datetime, float],
+    price_production: float,
+    *,
+    price_schedule: Iterable[dict[str, Any]] | None = None,
+    to_local: Any = None,
+    precision: int = 4,
+) -> dict[datetime, float]:
+    """Spočítá hodinovou kompenzaci (kladný příjem) za dodávku do sítě."""
+    fallback_prod = max(float(price_production), 0.0)
+    schedule = normalize_price_schedule(price_schedule) if price_schedule else []
+    compensation: dict[datetime, float] = {}
+
+    for hour_start in sorted(hourly_production):
+        if schedule:
+            local_dt = to_local(hour_start) if callable(to_local) else hour_start
+            _, _, p_prod = resolve_prices_for_date(
+                schedule,
+                local_dt,
+                fallback_production=fallback_prod,
+            )
+        else:
+            p_prod = fallback_prod
+        kwh = max(hourly_production.get(hour_start, 0.0), 0.0)
+        compensation[hour_start] = round(kwh * p_prod, precision)
+
+    return compensation
 
 
 def count_schedule_sources(

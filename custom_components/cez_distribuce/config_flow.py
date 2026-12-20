@@ -18,6 +18,11 @@ except ImportError:
     flow_section = None  # type: ignore[assignment]
 
 try:
+    from homeassistant.helpers import selector
+except ImportError:
+    selector = None  # type: ignore[assignment]
+
+try:
     from homeassistant.util.ssl import get_default_context
 except ImportError:
     get_default_context = None  # type: ignore[assignment]
@@ -46,6 +51,9 @@ from .const import (
     CONF_PORTAL_ENVIRONMENT,
     CONF_PORTAL_PARTNER,
     CONF_PRICE_NT,
+    CONF_PRICE_PRODUCTION,
+    CONF_PRICE_SCHEDULE,
+    CONF_PRICE_VALID_FROM,
     CONF_PRICE_VT,
     CONF_USERNAME,
     DATA_SIGNALS,
@@ -53,8 +61,10 @@ from .const import (
     DEFAULT_ENABLE_HDO,
     DEFAULT_ENABLE_OUTAGES,
     DEFAULT_ENABLE_PND,
+    DEFAULT_ENABLE_PRODUCTION_COSTS,
     DEFAULT_ENABLE_READINGS,
     DEFAULT_PRICE_NT,
+    DEFAULT_PRICE_PRODUCTION,
     DEFAULT_PRICE_VT,
     DOMAIN,
     OM_TYPE_CONSUMPTION,
@@ -62,6 +72,13 @@ from .const import (
     PORTAL_ENVIRONMENT_NAMES,
 )
 from .hdo_split import build_hdo_signal_options
+from .pricing import (
+    MAX_PRICE_PER_KWH,
+    PriceScheduleError,
+    format_price_schedule_markdown,
+    normalize_price_schedule,
+    update_price_schedule_from_options,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -82,6 +99,7 @@ _CONSUMPTION_FEATURE_DEFAULTS: tuple[tuple[str, bool], ...] = (
 _PRODUCTION_FEATURE_DEFAULTS: tuple[tuple[str, bool], ...] = (
     (CONF_ENABLE_OUTAGES, DEFAULT_ENABLE_OUTAGES),
     (CONF_ENABLE_PND, DEFAULT_ENABLE_PND),
+    (CONF_ENABLE_COSTS, DEFAULT_ENABLE_PRODUCTION_COSTS),
 )
 SECTION_FEATURES = "features"
 
@@ -90,6 +108,19 @@ def _hass_language(hass: Any) -> str:
     config = getattr(hass, "config", None)
     lang = getattr(config, "language", None) or "cs"
     return "cs" if str(lang).lower().startswith("cs") else "en"
+
+
+def _hass_currency(hass: Any) -> str:
+    config = getattr(hass, "config", None)
+    currency = getattr(config, "currency", None) or "CZK"
+    return str(currency).strip().upper() or "CZK"
+
+
+def _date_field_validator() -> Any:
+    """Kalendářový selektor data v HA UI, se zálohou na textový řetězec v testech."""
+    if selector is not None and hasattr(selector, "DateSelector"):
+        return selector.DateSelector()
+    return str
 
 
 def _entry_feature_enabled(
@@ -374,11 +405,11 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 vol.Required(
                     CONF_PRICE_VT,
                     default=float(defaults.get(CONF_PRICE_VT, DEFAULT_PRICE_VT)),
-                ): vol.All(vol.Coerce(float), vol.Range(min=0)),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0, max=MAX_PRICE_PER_KWH)),
                 vol.Required(
                     CONF_PRICE_NT,
                     default=float(defaults.get(CONF_PRICE_NT, DEFAULT_PRICE_NT)),
-                ): vol.All(vol.Coerce(float), vol.Range(min=0)),
+                ): vol.All(vol.Coerce(float), vol.Range(min=0, max=MAX_PRICE_PER_KWH)),
                 **_build_features_schema_fields(
                     _CONSUMPTION_FEATURE_DEFAULTS, defaults
                 ),
@@ -414,24 +445,40 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             ):
                 errors["base"] = "no_features_enabled"
             else:
-                price_vt = (
-                    float(user_input.get(CONF_PRICE_VT, DEFAULT_PRICE_VT))
-                    if not is_production
-                    else DEFAULT_PRICE_VT
-                )
+                if is_production:
+                    price_prod = float(
+                        user_input.get(CONF_PRICE_PRODUCTION, DEFAULT_PRICE_PRODUCTION)
+                    )
+                    return await self._async_create_entry(
+                        "",
+                        DEFAULT_PRICE_VT,
+                        DEFAULT_PRICE_NT,
+                        price_production=price_prod,
+                        features=features,
+                    )
+                price_vt = float(user_input.get(CONF_PRICE_VT, DEFAULT_PRICE_VT))
                 return await self._async_create_entry(
-                    "", price_vt, DEFAULT_PRICE_NT, features=features
+                    "", price_vt, price_vt, features=features
                 )
 
         defaults = user_input or {}
         schema_fields: dict[Any, Any] = {}
-        if not is_production:
+        if is_production:
+            schema_fields[
+                vol.Optional(
+                    CONF_PRICE_PRODUCTION,
+                    default=float(
+                        defaults.get(CONF_PRICE_PRODUCTION, DEFAULT_PRICE_PRODUCTION)
+                    ),
+                )
+            ] = vol.All(vol.Coerce(float), vol.Range(min=0, max=MAX_PRICE_PER_KWH))
+        else:
             schema_fields[
                 vol.Required(
                     CONF_PRICE_VT,
                     default=float(defaults.get(CONF_PRICE_VT, DEFAULT_PRICE_VT)),
                 )
-            ] = vol.All(vol.Coerce(float), vol.Range(min=0))
+            ] = vol.All(vol.Coerce(float), vol.Range(min=0, max=MAX_PRICE_PER_KWH))
         schema_fields.update(_build_features_schema_fields(feature_defs, defaults))
 
         return self.async_show_form(
@@ -619,6 +666,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         hdo_signal: str,
         price_vt: float,
         price_nt: float,
+        price_production: float | None = None,
         features: Mapping[str, bool] | None = None,
     ) -> FlowResult:
         """Vytvoří config entry."""
@@ -654,13 +702,18 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_HDO_SIGNAL: hdo_signal,
                 CONF_PRICE_VT: price_vt,
                 CONF_PRICE_NT: price_nt,
+                **(
+                    {CONF_PRICE_PRODUCTION: price_production}
+                    if price_production is not None
+                    else {}
+                ),
                 **(dict(features) if features else {}),
             },
         )
 
 
 class CezOptionsFlow(config_entries.OptionsFlowWithReload):
-    """Změna cen VT/NT a HDO signálu bez nového přidání odběrného místa (issue #44).
+    """Změna cen VT/NT, výkupní ceny, cenového kalendáře, HDO signálu a funkcí.
 
     Hodnoty se ukládají do entry.options; koordinátor i senzory je čtou
     přednostně odtud, se zálohou na entry.data (hodnoty zadané při přidání).
@@ -671,6 +724,8 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
     ) -> FlowResult:
         entry = self.config_entry
         errors: dict[str, str] = {}
+        lang = _hass_language(self.hass)
+        currency = _hass_currency(self.hass)
         is_production = (
             entry.data.get(CONF_OM_TYPE) or OM_TYPE_CONSUMPTION
         ) in OM_TYPES_PRODUCTION
@@ -685,6 +740,39 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
                 else _CONSUMPTION_FEATURE_DEFAULTS
             )
         }
+        current_schedule = normalize_price_schedule(
+            entry.options.get(CONF_PRICE_SCHEDULE, entry.data.get(CONF_PRICE_SCHEDULE))
+        )
+        current_vt = float(
+            entry.options.get(CONF_PRICE_VT, entry.data.get(CONF_PRICE_VT, DEFAULT_PRICE_VT))
+        )
+        current_nt = float(
+            entry.options.get(CONF_PRICE_NT, entry.data.get(CONF_PRICE_NT, DEFAULT_PRICE_NT))
+        )
+        current_prod_price = float(
+            entry.options.get(
+                CONF_PRICE_PRODUCTION,
+                entry.data.get(CONF_PRICE_PRODUCTION, DEFAULT_PRICE_PRODUCTION),
+            )
+        )
+
+        coordinator = (self.hass.data.get(DOMAIN) or {}).get(entry.entry_id)
+        signals_data = (
+            (coordinator.data or {}).get(DATA_SIGNALS)
+            if (coordinator is not None and not is_production)
+            else None
+        )
+        signal_options, raw_overview = (
+            build_hdo_signal_options(
+                signals_data,
+                today=dt_util.now().date(),
+                language=lang,
+                extra_codes=(current_hdo,) if current_hdo else (),
+            )
+            if not is_production
+            else ({}, "")
+        )
+        is_single_tariff = (not is_production) and (not signal_options) and (not current_hdo)
 
         if user_input is not None:
             feature_inputs = _extract_feature_inputs(user_input)
@@ -692,27 +780,87 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
                 k: bool(feature_inputs.get(k, current_features[k]))
                 for k in current_features
             }
+            raw_valid_from = user_input.get(CONF_PRICE_VALID_FROM)
             if not _has_any_enabled_feature(resolved_features, is_production=is_production):
                 errors["base"] = "no_features_enabled"
             elif is_production:
-                return self.async_create_entry(data=resolved_features)
+                new_prod = float(
+                    user_input.get(CONF_PRICE_PRODUCTION, current_prod_price)
+                )
+                try:
+                    new_schedule = update_price_schedule_from_options(
+                        current_schedule,
+                        currency=currency,
+                        valid_from=raw_valid_from,
+                        is_production=True,
+                        new_production=new_prod,
+                        prev_production=current_prod_price,
+                    )
+                except PriceScheduleError:
+                    errors[CONF_PRICE_VALID_FROM] = "invalid_price_date"
+                else:
+                    options_data: dict[str, Any] = {
+                        CONF_PRICE_PRODUCTION: new_prod,
+                        **resolved_features,
+                    }
+                    if new_schedule:
+                        options_data[CONF_PRICE_SCHEDULE] = new_schedule
+                    return self.async_create_entry(data=options_data)
             else:
-                options_data: dict[str, Any] = {
-                    CONF_PRICE_VT: user_input[CONF_PRICE_VT],
-                    CONF_PRICE_NT: user_input[CONF_PRICE_NT],
-                    **resolved_features,
-                }
-                if CONF_HDO_SIGNAL in user_input:
-                    options_data[CONF_HDO_SIGNAL] = user_input[CONF_HDO_SIGNAL]
-                elif current_hdo:
-                    options_data[CONF_HDO_SIGNAL] = current_hdo
-                return self.async_create_entry(data=options_data)
+                new_vt = float(user_input[CONF_PRICE_VT])
+                new_nt = (
+                    new_vt
+                    if is_single_tariff
+                    else float(user_input.get(CONF_PRICE_NT, current_nt))
+                )
+                try:
+                    new_schedule = update_price_schedule_from_options(
+                        current_schedule,
+                        currency=currency,
+                        valid_from=raw_valid_from,
+                        is_production=False,
+                        new_vt=new_vt,
+                        new_nt=new_nt,
+                        prev_vt=current_vt,
+                        prev_nt=current_nt,
+                    )
+                except PriceScheduleError:
+                    errors[CONF_PRICE_VALID_FROM] = "invalid_price_date"
+                else:
+                    options_data = {
+                        CONF_PRICE_VT: new_vt,
+                        CONF_PRICE_NT: new_nt,
+                        **resolved_features,
+                    }
+                    if new_schedule:
+                        options_data[CONF_PRICE_SCHEDULE] = new_schedule
+                    if CONF_HDO_SIGNAL in user_input:
+                        options_data[CONF_HDO_SIGNAL] = user_input[CONF_HDO_SIGNAL]
+                    elif current_hdo:
+                        options_data[CONF_HDO_SIGNAL] = current_hdo
+                    return self.async_create_entry(data=options_data)
 
         defaults = user_input or {}
         schema_fields: dict[Any, Any] = {}
-        signals_overview = ""
+        signals_overview = f"\n\n{raw_overview}" if raw_overview else ""
+        raw_price_overview = format_price_schedule_markdown(
+            current_schedule,
+            is_production=is_production,
+            is_single_tariff=is_single_tariff,
+            language=lang,
+        )
+        price_schedule_overview = f"\n\n{raw_price_overview}" if raw_price_overview else ""
 
         if is_production:
+            schema_fields[
+                vol.Optional(
+                    CONF_PRICE_PRODUCTION,
+                    default=float(
+                        defaults.get(CONF_PRICE_PRODUCTION, current_prod_price)
+                    ),
+                )
+            ] = vol.All(vol.Coerce(float), vol.Range(min=0, max=MAX_PRICE_PER_KWH))
+            schema_fields[vol.Optional(CONF_PRICE_VALID_FROM)] = _date_field_validator()
             schema_fields.update(
                 _build_features_schema_fields(
                     _PRODUCTION_FEATURE_DEFAULTS, defaults, current_features
@@ -721,31 +869,12 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
             return self.async_show_form(
                 step_id="init",
                 data_schema=vol.Schema(schema_fields),
-                description_placeholders={"signals_overview": ""},
+                description_placeholders={
+                    "signals_overview": "",
+                    "price_schedule_overview": price_schedule_overview,
+                },
                 errors=errors,
             )
-
-        current_vt = entry.options.get(
-            CONF_PRICE_VT, entry.data.get(CONF_PRICE_VT, DEFAULT_PRICE_VT)
-        )
-        current_nt = entry.options.get(
-            CONF_PRICE_NT, entry.data.get(CONF_PRICE_NT, DEFAULT_PRICE_NT)
-        )
-
-        coordinator = (self.hass.data.get(DOMAIN) or {}).get(entry.entry_id)
-        signals_data = (
-            (coordinator.data or {}).get(DATA_SIGNALS)
-            if coordinator is not None
-            else None
-        )
-        signal_options, raw_overview = build_hdo_signal_options(
-            signals_data,
-            today=dt_util.now().date(),
-            language=_hass_language(self.hass),
-            extra_codes=(current_hdo,) if current_hdo else (),
-        )
-        if raw_overview:
-            signals_overview = f"\n\n{raw_overview}"
 
         if signal_options:
             first_signal = next(iter(signal_options))
@@ -759,12 +888,14 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
             vol.Required(
                 CONF_PRICE_VT, default=float(defaults.get(CONF_PRICE_VT, current_vt))
             )
-        ] = vol.All(vol.Coerce(float), vol.Range(min=0))
-        schema_fields[
-            vol.Required(
-                CONF_PRICE_NT, default=float(defaults.get(CONF_PRICE_NT, current_nt))
-            )
-        ] = vol.All(vol.Coerce(float), vol.Range(min=0))
+        ] = vol.All(vol.Coerce(float), vol.Range(min=0, max=MAX_PRICE_PER_KWH))
+        if not is_single_tariff:
+            schema_fields[
+                vol.Required(
+                    CONF_PRICE_NT, default=float(defaults.get(CONF_PRICE_NT, current_nt))
+                )
+            ] = vol.All(vol.Coerce(float), vol.Range(min=0, max=MAX_PRICE_PER_KWH))
+        schema_fields[vol.Optional(CONF_PRICE_VALID_FROM)] = _date_field_validator()
         schema_fields.update(
             _build_features_schema_fields(
                 _CONSUMPTION_FEATURE_DEFAULTS, defaults, current_features
@@ -774,6 +905,9 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(schema_fields),
-            description_placeholders={"signals_overview": signals_overview},
+            description_placeholders={
+                "signals_overview": signals_overview,
+                "price_schedule_overview": price_schedule_overview,
+            },
             errors=errors,
         )

@@ -89,16 +89,18 @@ class _FakeServices:
     def has_service(self, domain: str, service: str) -> bool:
         return (domain, service) in self._services
 
-    def async_register(self, domain: str, service: str, handler, schema=None) -> None:
-        self._services[(domain, service)] = (handler, schema)
+    def async_register(
+        self, domain: str, service: str, handler, schema=None, supports_response=None
+    ) -> None:
+        self._services[(domain, service)] = (handler, schema, supports_response)
 
     def async_remove(self, domain: str, service: str) -> None:
         self._services.pop((domain, service), None)
 
-    async def async_call(self, domain: str, service: str, data: dict[str, Any]) -> None:
-        handler, _ = self._services[(domain, service)]
+    async def async_call(self, domain: str, service: str, data: dict[str, Any]) -> Any:
+        handler, _, _ = self._services[(domain, service)]
         call = types.SimpleNamespace(data=data)
-        await handler(call)
+        return await handler(call)
 
 
 class _FakeHass:
@@ -435,12 +437,14 @@ class _FakeApiClient:
         readings: list[dict[str, Any]] | None = None,
         signals: dict[str, Any] | None = None,
         outages: list[dict[str, Any]] | None = None,
+        unit: str = "kW",
     ) -> None:
         self._pnd_values = pnd_values
         self._status_codes = status_codes if status_codes is not None else ["03", "05"]
         self._readings = readings if readings is not None else []
         self._signals = signals if signals is not None else {"signals": []}
         self._outages = outages if outages is not None else []
+        self._unit = unit
         self.pnd_calls = 0
         self.pnd_status_calls = 0
         self.requested_assembly_codes: list[str] = []
@@ -458,7 +462,7 @@ class _FakeApiClient:
         self.pnd_calls += 1
         if "assembly_code" in kwargs:
             self.requested_assembly_codes.append(kwargs["assembly_code"])
-        return [{"unit": "kW", "values": list(self._pnd_values)}]
+        return [{"unit": self._unit, "values": list(self._pnd_values)}]
 
     async def get_pnd_status(self, _partner: str):
         self.pnd_status_calls += 1
@@ -1539,7 +1543,7 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(created["data"][self.cez_const.CONF_ENABLE_PND])
         self.assertTrue(created["data"][self.cez_const.CONF_ENABLE_HDO])
 
-        # Production (FVE) OM goes to configure_features with outages + PND only
+        # Production (FVE) OM goes to configure_features with outages, PND, costs and feed-in price
         prod_flow = self.cez_flow.CezDistribuceConfigFlow()
         prod_flow.hass = hass
         prod_flow._selected_ean = "859182400100000012"
@@ -1550,10 +1554,15 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prod_form["step_id"], "configure_features")
         self.assertEqual(
             set(prod_form["data_schema"].keys()),
-            {self.cez_const.CONF_ENABLE_OUTAGES, self.cez_const.CONF_ENABLE_PND},
+            {
+                self.cez_const.CONF_PRICE_PRODUCTION,
+                self.cez_const.CONF_ENABLE_OUTAGES,
+                self.cez_const.CONF_ENABLE_PND,
+                self.cez_const.CONF_ENABLE_COSTS,
+            },
         )
 
-        # OptionsFlow is supported for production too and shows outages + PND
+        # OptionsFlow is supported for production too and shows feed-in price, date and toggles
         prod_entry = _FakeEntry(
             entry_id="entry-fve",
             data={self.cez_const.CONF_EAN: "859182400100000012", self.cez_const.CONF_OM_TYPE: "V"},
@@ -1567,13 +1576,26 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         opt_form = await opt_flow.async_step_init()
         self.assertEqual(
             set(opt_form["data_schema"].keys()),
-            {self.cez_const.CONF_ENABLE_OUTAGES, self.cez_const.CONF_ENABLE_PND},
+            {
+                self.cez_const.CONF_PRICE_PRODUCTION,
+                self.cez_const.CONF_PRICE_VALID_FROM,
+                self.cez_const.CONF_ENABLE_OUTAGES,
+                self.cez_const.CONF_ENABLE_PND,
+                self.cez_const.CONF_ENABLE_COSTS,
+            },
         )
         opt_saved = await opt_flow.async_step_init(
-            {self.cez_const.CONF_ENABLE_OUTAGES: False, self.cez_const.CONF_ENABLE_PND: True}
+            {
+                self.cez_const.CONF_PRICE_PRODUCTION: 1.75,
+                self.cez_const.CONF_ENABLE_OUTAGES: False,
+                self.cez_const.CONF_ENABLE_PND: True,
+                self.cez_const.CONF_ENABLE_COSTS: True,
+            }
         )
         self.assertFalse(opt_saved["data"][self.cez_const.CONF_ENABLE_OUTAGES])
         self.assertTrue(opt_saved["data"][self.cez_const.CONF_ENABLE_PND])
+        self.assertTrue(opt_saved["data"][self.cez_const.CONF_ENABLE_COSTS])
+        self.assertEqual(opt_saved["data"][self.cez_const.CONF_PRICE_PRODUCTION], 1.75)
 
     async def test_feature_toggles_skip_api_calls_and_cleanup_disabled_entities(self) -> None:
         self.dt_util._now_override = datetime(2026, 4, 15, 10, 0, tzinfo=PRAGUE)
@@ -1845,6 +1867,375 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(key, sec["data"], f"{rel} missing {key} in section data")
                     self.assertIn(key, sec["data_description"], f"{rel} missing {key} in section data_description")
                     self.assertNotEqual(sec["data"][key], key)
+            # Ověření nových klíčů pro cenový kalendář, FVE kompenzaci a službu
+            opt_init = payload["options"]["step"]["init"]
+            self.assertIn("{price_schedule_overview}", opt_init["description"])
+            self.assertIn("price_production", opt_init["data"])
+            self.assertIn("price_valid_from", opt_init["data"])
+            self.assertIn("invalid_price_date", payload["options"]["error"])
+            svc_fields = payload["services"]["recalculate_statistics"]["fields"]
+            for f in ("start_date", "end_date", "dry_run"):
+                self.assertIn(f, svc_fields, f"{rel} missing service field {f}")
+
+    async def test_production_compensation_and_monthly_last_day_sensors(self) -> None:
+        """FVE výroba má měsíční/denní dodávku s pokrytím a volitelnou kompenzaci."""
+        self.dt_util._now_override = datetime(2026, 5, 3, 10, 0, tzinfo=PRAGUE)
+        ean = "859182400100000077"
+        recorder = _FakeRecorder()
+        hass = _FakeHass(recorder, currency="CZK")
+
+        # 24 hodin za 2026-05-02 (celý uzavřený den v UTC: 2026-05-01 22:00 .. 2026-05-02 22:00)
+        day_start_utc = datetime(2026, 5, 1, 22, 0, tzinfo=timezone.utc)
+        pnd_values = [
+            {
+                "time": (day_start_utc + timedelta(hours=h + 1)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                "value": 1.0,
+            }
+            for h in range(24)
+        ]
+        client = _FakeApiClient(pnd_values, unit="kWh")
+        coordinator = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            client,
+            ean=ean,
+            uid="u-fve",
+            partner="p-fve",
+            anlage="a-fve",
+            om_type="V",
+            price_production=1.5,
+            enable_costs=True,
+        )
+        coordinator.data = {self.cez_const.DATA_OUTAGES: []}
+        await coordinator._async_run_pnd_sync(coordinator.data)
+
+        prod_stat = coordinator.statistic_id_for(self.cez_const.STATISTIC_PRODUCTION)
+        comp_stat = coordinator.statistic_id_for(self.cez_const.STATISTIC_PRODUCTION_COST)
+        self.assertIn(prod_stat, recorder.stats)
+        self.assertIn(comp_stat, recorder.stats)
+        self.assertEqual(len(recorder.stats[comp_stat]), 24)
+        last_comp = recorder.stats[comp_stat][day_start_utc + timedelta(hours=23)]
+        self.assertAlmostEqual(last_comp["sum"], 36.0, places=3)  # 24 kWh * 1.5 CZK
+
+        entry = _FakeEntry(
+            entry_id="entry-fve-1",
+            title="FVE Střecha",
+            data={
+                self.cez_const.CONF_EAN: ean,
+                self.cez_const.CONF_OM_TYPE: "V",
+                self.cez_const.CONF_ENABLE_COSTS: True,
+                self.cez_const.CONF_PRICE_PRODUCTION: 1.5,
+            },
+        )
+        hass.data[self.cez_const.DOMAIN] = {entry.entry_id: coordinator}
+        sensors: list[Any] = []
+        await self.cez_sensor.async_setup_entry(hass, entry, sensors.extend)
+        by_uid = {e.unique_id: e for e in sensors}
+
+        self.assertIn(f"{ean}_monthly_production", by_uid)
+        self.assertIn(f"{ean}_last_day_production", by_uid)
+        self.assertIn(f"{ean}_monthly_production_cost", by_uid)
+
+        monthly_prod = by_uid[f"{ean}_monthly_production"]
+        self.assertAlmostEqual(monthly_prod.native_value, 24.0, places=2)
+        m_attrs = monthly_prod.extra_state_attributes
+        self.assertEqual(m_attrs["pocet_hodin"], 24)
+        self.assertEqual(m_attrs["ocekavany_pocet_hodin"], 58)  # 2*24 + 10h
+        self.assertFalse(m_attrs["kompletni"])
+        self.assertAlmostEqual(m_attrs["kompenzace_mesic"], 36.0, places=2)
+
+        last_day = by_uid[f"{ean}_last_day_production"]
+        self.assertAlmostEqual(last_day.native_value, 24.0, places=2)
+        d_attrs = last_day.extra_state_attributes
+        self.assertEqual(d_attrs["datum"], "2026-05-02")
+        self.assertEqual(d_attrs["pocet_hodin"], 24)
+        self.assertEqual(d_attrs["ocekavany_pocet_hodin"], 24)
+        self.assertTrue(d_attrs["kompletni"])
+        self.assertAlmostEqual(d_attrs["kompenzace"], 36.0, places=2)
+
+        comp_sensor = by_uid[f"{ean}_monthly_production_cost"]
+        self.assertAlmostEqual(comp_sensor.native_value, 36.0, places=2)
+
+        # Výchozí FVE bez zapnutých nákladů nevytváří kompenzační statistiku ani senzor
+        coord_default = self.cez_coord.CezDistribuceCoordinator(
+            hass, _FakeApiClient([]), ean=ean, uid="u2", om_type="V"
+        )
+        self.assertFalse(coord_default.enable_costs)
+        self.assertNotIn(self.cez_const.STATISTIC_PRODUCTION_COST, coord_default.statistic_ids)
+
+    async def test_price_schedule_options_single_tariff_and_currency_guard(self) -> None:
+        """Cenový kalendář, dynamická aktuální cena, skrytí NT u jednotarifu a ochrana měny."""
+        self.dt_util._now_override = datetime(2026, 6, 15, 12, 0, tzinfo=PRAGUE)
+        ean = "859182400100000088"
+        recorder = _FakeRecorder()
+        hass = _FakeHass(recorder, currency="CZK")
+
+        # 1) Jednotarifní OM v OptionsFlow skryje price_nt a uloží price_nt == price_vt
+        single_entry = _FakeEntry(
+            entry_id="entry-single-opt",
+            data={
+                self.cez_const.CONF_EAN: ean,
+                self.cez_const.CONF_HDO_SIGNAL: "",
+                self.cez_const.CONF_PRICE_VT: 4.5,
+                self.cez_const.CONF_PRICE_NT: 4.5,
+            },
+        )
+        single_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass, _FakeApiClient([]), ean=ean, uid="u-s", hdo_signal="", price_vt=4.5, price_nt=4.5
+        )
+        single_coord.data = {self.cez_const.DATA_SIGNALS: {"signals": []}}
+        hass.data[self.cez_const.DOMAIN] = {single_entry.entry_id: single_coord}
+
+        opt_flow = self.cez_flow.CezOptionsFlow()
+        opt_flow.hass = hass
+        opt_flow.config_entry = single_entry
+        opt_flow.async_show_form = lambda **kwargs: {"type": "form", **kwargs}
+        opt_flow.async_create_entry = lambda **kwargs: {"type": "create_entry", **kwargs}
+
+        form = await opt_flow.async_step_init()
+        self.assertIn(self.cez_const.CONF_PRICE_VT, form["data_schema"])
+        self.assertNotIn(self.cez_const.CONF_PRICE_NT, form["data_schema"])
+        self.assertIn(self.cez_const.CONF_PRICE_VALID_FROM, form["data_schema"])
+
+        # Neplatné datum vrátí chybu formuláře
+        bad = await opt_flow.async_step_init(
+            {self.cez_const.CONF_PRICE_VT: 5.0, self.cez_const.CONF_PRICE_VALID_FROM: "not-a-date"}
+        )
+        self.assertEqual(bad["type"], "form")
+        self.assertEqual(bad["errors"][self.cez_const.CONF_PRICE_VALID_FROM], "invalid_price_date")
+
+        # Platné datum platnosti uloží původní cenu jako baseline + nové období
+        saved = await opt_flow.async_step_init(
+            {self.cez_const.CONF_PRICE_VT: 5.2, self.cez_const.CONF_PRICE_VALID_FROM: "2026-07-01"}
+        )
+        self.assertEqual(saved["type"], "create_entry")
+        self.assertEqual(saved["data"][self.cez_const.CONF_PRICE_NT], 5.2)
+        schedule = saved["data"][self.cez_const.CONF_PRICE_SCHEDULE]
+        self.assertEqual(len(schedule), 2)
+        self.assertEqual(schedule[0]["price_vt"], 4.5)
+        self.assertEqual(schedule[1]["valid_from"], "2026-07-01")
+        self.assertEqual(schedule[1]["price_vt"], 5.2)
+
+        # 2) CezCurrentPriceSensor bere cenu platnou DNES (15. 6. -> 4.5, 1. 7. -> 5.2)
+        sched_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            _FakeApiClient([]),
+            ean=ean,
+            uid="u-s",
+            hdo_signal="",
+            price_vt=5.2,
+            price_nt=5.2,
+            price_schedule=schedule,
+        )
+        sched_coord.data = {self.cez_const.DATA_SIGNALS: {"signals": []}}
+        price_sensor = self.cez_sensor.CezCurrentPriceSensor(
+            sched_coord, single_entry, ean, ""
+        )
+        self.assertEqual(price_sensor.native_value, 4.5)
+        self.dt_util._now_override = datetime(2026, 7, 1, 8, 0, tzinfo=PRAGUE)
+        self.assertEqual(price_sensor.native_value, 5.2)
+
+        # 3) Ochrana měny: při změně měny HA na EUR se pozastaví zápis nákladů
+        hass_eur = _FakeHass(recorder, currency="EUR")
+        eur_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass_eur,
+            _FakeApiClient([]),
+            ean=ean,
+            uid="u-eur",
+            price_schedule=schedule,
+        )
+        self.assertEqual(eur_coord.currency_mismatch, "CZK")
+        self.assertFalse(eur_coord.can_write_costs)
+
+    async def test_recalculate_service_date_range_dry_run_and_production(self) -> None:
+        """Služba recalculate_statistics umí start_date/end_date, dry_run a FVE kompenzaci."""
+        self.dt_util._now_override = datetime(2026, 5, 5, 10, 0, tzinfo=PRAGUE)
+        recorder = _FakeRecorder()
+        hass = _FakeHass(recorder, currency="CZK")
+        ean_c = "859182400100000031"
+        ean_p = "859182400100000032"
+
+        c_cons = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            _FakeApiClient([]),
+            ean=ean_c,
+            uid="uc",
+            price_vt=5.0,
+            price_nt=2.0,
+            price_schedule=[
+                {"valid_from": "2026-05-01", "currency": "CZK", "price_vt": 5.0, "price_nt": 2.0},
+                {"valid_from": "2026-05-03", "currency": "CZK", "price_vt": 6.0, "price_nt": 3.0},
+            ],
+        )
+        c_cons.data = {self.cez_const.DATA_SIGNALS: {"signals": []}}
+        # Nasypeme VT/NT spotřebu za 2. 5. (1 hodina) a 3. 5. (1 hodina)
+        h_may2 = datetime(2026, 5, 2, 10, 0, tzinfo=timezone.utc)
+        h_may3 = datetime(2026, 5, 3, 10, 0, tzinfo=timezone.utc)
+        recorder.add_external_statistics(
+            {"statistic_id": c_cons.statistic_id_for(self.cez_const.STATISTIC_CONSUMPTION_VT)},
+            [{"start": h_may2, "state": 2.0, "sum": 2.0}, {"start": h_may3, "state": 2.0, "sum": 4.0}],
+        )
+        recorder.add_external_statistics(
+            {"statistic_id": c_cons.statistic_id_for(self.cez_const.STATISTIC_CONSUMPTION_NT)},
+            [{"start": h_may2, "state": 1.0, "sum": 1.0}, {"start": h_may3, "state": 1.0, "sum": 2.0}],
+        )
+
+        c_prod = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            _FakeApiClient([]),
+            ean=ean_p,
+            uid="up",
+            om_type="V",
+            price_production=2.0,
+            enable_costs=True,
+        )
+        c_prod.data = {}
+        recorder.add_external_statistics(
+            {"statistic_id": c_prod.statistic_id_for(self.cez_const.STATISTIC_PRODUCTION)},
+            [{"start": h_may2, "state": 3.0, "sum": 3.0}],
+        )
+
+        hass.data[self.cez_const.DOMAIN] = {"ec": c_cons, "ep": c_prod}
+        self.cez_init._async_register_services(hass)
+        writes_before = len(recorder.write_calls)
+
+        # dry_run=True nic nezapíše do Recorderu a vrátí přehled pro oba
+        preview = await hass.services.async_call(
+            self.cez_const.DOMAIN,
+            self.cez_const.SERVICE_RECALCULATE_STATISTICS,
+            {
+                "start_date": "2026-05-02",
+                "end_date": "2026-05-03",
+                "recalculate_costs_only": True,
+                "dry_run": True,
+            },
+        )
+        self.assertEqual(len(recorder.write_calls), writes_before)
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["matched"], 2)
+        by_type = {r["is_production"]: r for r in preview["results"]}
+        # May 2: 2*5 + 1*2 = 12; May 3: 2*6 + 1*3 = 15 -> total 27.0 CZK
+        self.assertEqual(by_type[False]["status"], "preview")
+        self.assertAlmostEqual(by_type[False]["cost_total"], 27.0, places=2)
+        self.assertEqual(by_type[True]["status"], "preview")
+        self.assertAlmostEqual(by_type[True]["production_compensation"], 6.0, places=2)
+
+        # Ostrý přepočet zapíše náklady i FVE kompenzaci
+        applied = await hass.services.async_call(
+            self.cez_const.DOMAIN,
+            self.cez_const.SERVICE_RECALCULATE_STATISTICS,
+            {
+                "start_date": "2026-05-02",
+                "end_date": "2026-05-03",
+                "recalculate_costs_only": True,
+                "dry_run": False,
+            },
+        )
+        self.assertGreater(len(recorder.write_calls), writes_before)
+        self.assertEqual(applied["results"][0]["status"], "completed")
+        self.assertIn(
+            c_prod.statistic_id_for(self.cez_const.STATISTIC_PRODUCTION_COST),
+            recorder.stats,
+        )
+
+        # Neplatná kombinace days + start_date vyhodí chybu validace
+        with self.assertRaises(Exception):
+            await hass.services.async_call(
+                self.cez_const.DOMAIN,
+                self.cez_const.SERVICE_RECALCULATE_STATISTICS,
+                {"days": 10, "start_date": "2026-05-01", "end_date": "2026-05-02"},
+            )
+
+    async def test_diagnostics_redacts_secrets_and_masks_ean(self) -> None:
+        """diagnostics.py anonymizuje heslo, e-mail, EAN, partnera i statistic_ids."""
+        diag_mod = importlib.import_module("custom_components.cez_distribuce.diagnostics")
+        ean = "859182400123456789"
+        hass = _FakeHass(_FakeRecorder(), currency="CZK")
+        coord = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            _FakeApiClient([]),
+            ean=ean,
+            uid="secret-uid",
+            partner="0012345678",
+            anlage="0098765432",
+            price_schedule=[
+                {"valid_from": "2026-01-01", "currency": "CZK", "price_vt": 5.0, "price_nt": 2.5}
+            ],
+        )
+        coord._hdo_history = {"2026-05-01": "00:00-06:00", "2026-05-02": "00:00-06:00"}
+        coord.pnd_status_info = {
+            "partner": "0012345678",
+            "assembly_code_used": "03",
+            "codes_found": ["03", "05"],
+        }
+        entry = _FakeEntry(
+            entry_id="entry-diag",
+            title=f"ČEZ {ean}",
+            data={
+                self.cez_const.CONF_USERNAME: "jan.novak@example.cz",
+                self.cez_const.CONF_PASSWORD: "super-secret-password",
+                self.cez_const.CONF_EAN: ean,
+                "uid": "secret-uid",
+                self.cez_const.CONF_PARTNER: "0012345678",
+                self.cez_const.CONF_ANLAGE: "0098765432",
+            },
+        )
+        hass.data[self.cez_const.DOMAIN] = {entry.entry_id: coord}
+
+        payload = await diag_mod.async_get_config_entry_diagnostics(hass, entry)
+        import json
+
+        dumped = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn("jan.novak@example.cz", dumped)
+        self.assertNotIn("super-secret-password", dumped)
+        self.assertNotIn(ean, dumped)
+        self.assertNotIn("secret-uid", dumped)
+        self.assertNotIn("0012345678", dumped)
+        self.assertNotIn("0098765432", dumped)
+        self.assertEqual(payload["entry"]["ean_masked"], "8591**********6789")
+        self.assertEqual(payload["coordinator"]["hdo_history"]["days_stored"], 2)
+        self.assertEqual(payload["coordinator"]["price_schedule_periods"], 1)
+
+    async def test_mepas_proactive_jwt_expiry_refresh(self) -> None:
+        """MEPAS klient proaktivně obnoví token před vypršením JWT `exp`."""
+        import base64
+        import json
+        import time
+
+        def _fake_jwt(exp: float) -> str:
+            hdr = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode()
+            pay = base64.urlsafe_b64encode(
+                json.dumps({"exp": int(exp)}).encode()
+            ).rstrip(b"=").decode()
+            return f"{hdr}.{pay}.sig"
+
+        client = self.cez_api.CezDistribuceApiClient("u@e.cz", "pw")
+        logins = 0
+
+        async def _fake_login_mepas() -> None:
+            nonlocal logins
+            logins += 1
+            client._mepas_access_token = _fake_jwt(time.time() + 3600)
+            client._mepas_token_expires_at = time.time() + 3600
+            client._mepas_generation += 1
+
+        client.login_mepas = _fake_login_mepas  # type: ignore[method-assign]
+
+        # Expirovaný / těsně před expirací (< 60 s margin) -> _mepas_token_valid() je False
+        client._mepas_access_token = _fake_jwt(time.time() + 10)
+        client._mepas_token_expires_at = time.time() + 10
+        self.assertFalse(client._mepas_token_valid())
+        await client._ensure_mepas_token()
+        self.assertEqual(logins, 1)
+        self.assertTrue(client._mepas_token_valid())
+
+        # Platný token (> 60 s zbývá) -> žádný další login
+        await client._ensure_mepas_token()
+        self.assertEqual(logins, 1)
+
+        # Ověření dekodéru JWT claims
+        decoded = self.cez_api._decode_jwt_claims(_fake_jwt(1893456000))
+        self.assertEqual(decoded.get("exp"), 1893456000)
+        self.assertEqual(self.cez_api._decode_jwt_claims("not-a-jwt"), {})
 
 if __name__ == "__main__":
     unittest.main()

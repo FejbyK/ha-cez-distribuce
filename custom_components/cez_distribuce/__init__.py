@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
+from datetime import date, datetime
 from typing import Any, Coroutine
 
 import aiohttp
@@ -16,6 +18,20 @@ from homeassistant.exceptions import (
     ConfigEntryError,
     ConfigEntryNotReady,
 )
+try:
+    from homeassistant.core import SupportsResponse
+except ImportError:  # unit testy bez plného HA
+    SupportsResponse = None  # type: ignore[assignment]
+
+try:
+    from homeassistant.exceptions import ServiceValidationError
+except ImportError:  # unit testy bez plného HA
+    ServiceValidationError = ValueError  # type: ignore[assignment,misc]
+
+try:
+    from homeassistant.helpers.service import async_register_admin_service
+except ImportError:  # unit testy bez plného HA
+    async_register_admin_service = None  # type: ignore[assignment]
 try:
     from homeassistant.helpers import device_registry as dr
     from homeassistant.helpers import entity_registry as er
@@ -49,22 +65,28 @@ from .const import (
     CONF_PORTAL_ENVIRONMENT,
     CONF_PORTAL_PARTNER,
     CONF_PRICE_NT,
+    CONF_PRICE_PRODUCTION,
+    CONF_PRICE_SCHEDULE,
     CONF_PRICE_VT,
     CONF_USERNAME,
     DEFAULT_ENABLE_COSTS,
     DEFAULT_ENABLE_HDO,
     DEFAULT_ENABLE_OUTAGES,
     DEFAULT_ENABLE_PND,
+    DEFAULT_ENABLE_PRODUCTION_COSTS,
     DEFAULT_ENABLE_READINGS,
     DEFAULT_PRICE_NT,
+    DEFAULT_PRICE_PRODUCTION,
     DEFAULT_PRICE_VT,
     DEVICE_SUBGROUPS,
     DOMAIN,
     MAX_BACKFILL_YEARS,
     OM_TYPE_CONSUMPTION,
+    OM_TYPES_PRODUCTION,
     SERVICE_RECALCULATE_STATISTICS,
 )
 from .coordinator import CezDistribuceCoordinator
+from .pricing import PriceScheduleError, parse_iso_date
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -73,12 +95,29 @@ PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR]
 SERVICE_RECALCULATE_SCHEMA = vol.Schema(
     {
         vol.Optional(CONF_EAN): str,
-        vol.Optional("days", default=30): vol.All(
+        vol.Optional("days"): vol.All(
             vol.Coerce(int), vol.Range(min=1, max=365 * MAX_BACKFILL_YEARS)
         ),
+        vol.Optional("start_date"): object,
+        vol.Optional("end_date"): object,
         vol.Optional("recalculate_costs_only", default=False): bool,
+        vol.Optional("dry_run", default=False): bool,
     }
 )
+
+
+def _parse_service_date(raw: Any, field_name: str) -> date:
+    """Naparsuje datum z volání služby (date/datetime/ISO YYYY-MM-DD)."""
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    try:
+        return parse_iso_date(raw)
+    except PriceScheduleError as err:
+        raise ServiceValidationError(
+            f"Neplatná hodnota parametru '{field_name}': {err}"
+        ) from err
 
 
 def _async_create_background_task(
@@ -92,29 +131,71 @@ def _async_create_background_task(
 
 
 def _async_register_services(hass: HomeAssistant) -> None:
-    """Zaregistruje doménové služby ČEZ (pokud ještě nejsou registrované)."""
+    """Zaregistruje administrátorské doménové služby ČEZ (pokud ještě nejsou registrované)."""
     if hass.services.has_service(DOMAIN, SERVICE_RECALCULATE_STATISTICS):
         return
 
-    async def _handle_recalculate(call: ServiceCall) -> None:
+    async def _handle_recalculate(call: ServiceCall) -> dict[str, Any]:
         target_ean = (call.data.get(CONF_EAN) or "").strip()
-        days = int(call.data.get("days", 30))
+        raw_days = call.data.get("days")
+        raw_start = call.data.get("start_date")
+        raw_end = call.data.get("end_date")
+        if isinstance(raw_start, str) and not raw_start.strip():
+            raw_start = None
+        if isinstance(raw_end, str) and not raw_end.strip():
+            raw_end = None
         recalculate_costs_only = bool(call.data.get("recalculate_costs_only", False))
+        dry_run = bool(call.data.get("dry_run", False))
+
+        start_date: date | None = None
+        end_date: date | None = None
+        if raw_start is not None or raw_end is not None:
+            if raw_start is None or raw_end is None:
+                raise ServiceValidationError(
+                    "Pro kalendářové období vyplňte oba parametry: start_date i end_date."
+                )
+            if raw_days is not None:
+                raise ServiceValidationError(
+                    "Nelze kombinovat parametr 'days' s parametry 'start_date' / 'end_date'."
+                )
+            start_date = _parse_service_date(raw_start, "start_date")
+            end_date = _parse_service_date(raw_end, "end_date")
+            if end_date < start_date:
+                raise ServiceValidationError(
+                    "Parametr 'end_date' nesmí být dříve než 'start_date'."
+                )
+            if (end_date - start_date).days > 365 * MAX_BACKFILL_YEARS:
+                raise ServiceValidationError(
+                    f"Rozsah přepočtu nesmí překročit {365 * MAX_BACKFILL_YEARS} dní."
+                )
+            days = max(1, (end_date - start_date).days + 1)
+        else:
+            days = int(raw_days) if raw_days is not None else 30
+
         coordinators = [
             coord
             for coord in (hass.data.get(DOMAIN) or {}).values()
             if isinstance(coord, CezDistribuceCoordinator)
         ]
         matched = 0
+        results: list[dict[str, Any]] = []
         for coordinator in coordinators:
             if target_ean and coordinator.ean != target_ean:
                 continue
-            if not target_ean and coordinator.is_production:
+            if not target_ean and coordinator.is_production and not coordinator.enable_costs:
                 continue
             matched += 1
-            await coordinator.async_recalculate_statistics(
-                days=days, recalculate_costs_only=recalculate_costs_only
-            )
+            call_kwargs: dict[str, Any] = {
+                "days": days,
+                "recalculate_costs_only": recalculate_costs_only,
+            }
+            if start_date is not None or end_date is not None or dry_run:
+                call_kwargs["start_date"] = start_date
+                call_kwargs["end_date"] = end_date
+                call_kwargs["dry_run"] = dry_run
+            res = await coordinator.async_recalculate_statistics(**call_kwargs)
+            if isinstance(res, dict):
+                results.append(res)
         if target_ean and matched == 0:
             _LOGGER.warning(
                 "Služba %s.%s: nebylo nalezeno žádné odběrné místo s EAN '%s'.",
@@ -122,12 +203,42 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 SERVICE_RECALCULATE_STATISTICS,
                 target_ean,
             )
+        return {
+            "dry_run": dry_run,
+            "matched": matched,
+            "results": results,
+        }
 
-    hass.services.async_register(
+    supports_response = (
+        SupportsResponse.OPTIONAL if SupportsResponse is not None else None
+    )
+    if callable(async_register_admin_service):
+        reg_kwargs: dict[str, Any] = {"schema": SERVICE_RECALCULATE_SCHEMA}
+        if supports_response is not None:
+            reg_kwargs["supports_response"] = supports_response
+        async_register_admin_service(
+            hass,
+            DOMAIN,
+            SERVICE_RECALCULATE_STATISTICS,
+            _handle_recalculate,
+            **reg_kwargs,
+        )
+        return
+
+    register_fn = hass.services.async_register
+    reg_kwargs = {"schema": SERVICE_RECALCULATE_SCHEMA}
+    if supports_response is not None:
+        try:
+            params = inspect.signature(register_fn).parameters
+            if "supports_response" in params:
+                reg_kwargs["supports_response"] = supports_response
+        except (TypeError, ValueError):
+            pass
+    register_fn(
         DOMAIN,
         SERVICE_RECALCULATE_STATISTICS,
         _handle_recalculate,
-        schema=SERVICE_RECALCULATE_SCHEMA,
+        **reg_kwargs,
     )
 
 
@@ -415,6 +526,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     price_nt = float(
         entry.options.get(CONF_PRICE_NT, entry.data.get(CONF_PRICE_NT, DEFAULT_PRICE_NT))
     )
+    price_production = float(
+        entry.options.get(
+            CONF_PRICE_PRODUCTION,
+            entry.data.get(CONF_PRICE_PRODUCTION, DEFAULT_PRICE_PRODUCTION),
+        )
+    )
+    price_schedule = entry.options.get(
+        CONF_PRICE_SCHEDULE, entry.data.get(CONF_PRICE_SCHEDULE)
+    )
+
+    is_production = om_type in OM_TYPES_PRODUCTION
 
     def _flag(key: str, default: bool) -> bool:
         return bool(entry.options.get(key, entry.data.get(key, default)))
@@ -423,7 +545,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     enable_readings = _flag(CONF_ENABLE_READINGS, DEFAULT_ENABLE_READINGS)
     enable_outages = _flag(CONF_ENABLE_OUTAGES, DEFAULT_ENABLE_OUTAGES)
     enable_pnd = _flag(CONF_ENABLE_PND, DEFAULT_ENABLE_PND)
-    enable_costs = _flag(CONF_ENABLE_COSTS, DEFAULT_ENABLE_COSTS)
+    enable_costs = _flag(
+        CONF_ENABLE_COSTS,
+        DEFAULT_ENABLE_PRODUCTION_COSTS if is_production else DEFAULT_ENABLE_COSTS,
+    )
 
     def _store_new_uid(new_uid: str) -> None:
         # Portál pro stejný EAN vrátil jiné UID (issue #43) - coordinator
@@ -441,6 +566,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hdo_signal=hdo_signal,
         price_vt=price_vt,
         price_nt=price_nt,
+        price_production=price_production,
+        price_schedule=price_schedule,
         on_uid_changed=_store_new_uid,
         defer_initial_pnd_sync=bool(enable_pnd and partner and anlage),
         enable_hdo=enable_hdo,

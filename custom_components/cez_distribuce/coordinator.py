@@ -26,6 +26,11 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+try:
+    from homeassistant.components import persistent_notification
+except ImportError:  # unit testy bez plného HA
+    persistent_notification = None  # type: ignore[assignment]
+
 from .api import (
     CezApiError,
     CezAuthError,
@@ -41,8 +46,10 @@ from .const import (
     DEFAULT_ENABLE_HDO,
     DEFAULT_ENABLE_OUTAGES,
     DEFAULT_ENABLE_PND,
+    DEFAULT_ENABLE_PRODUCTION_COSTS,
     DEFAULT_ENABLE_READINGS,
     DEFAULT_PRICE_NT,
+    DEFAULT_PRICE_PRODUCTION,
     DEFAULT_PRICE_VT,
     DOMAIN,
     MAX_BACKFILL_YEARS,
@@ -64,7 +71,9 @@ from .const import (
     STATISTIC_COST_TOTAL,
     STATISTIC_COST_VT,
     STATISTIC_PRODUCTION,
+    STATISTIC_PRODUCTION_COST,
     UPDATE_INTERVAL_SECONDS,
+    mask_ean,
     pnd_assembly_code_for,
     pnd_max_interval_days_for,
 )
@@ -74,11 +83,17 @@ from .hdo_split import (
     SOURCE_WEEKDAY,
     ScheduleLookup,
     calculate_hourly_costs,
+    calculate_hourly_production_compensation,
     count_schedule_sources,
     extract_signal_schedules,
     merge_schedule_history,
     split_hourly_consumption,
     split_interval_consumption,
+)
+from .pricing import (
+    normalize_price_schedule,
+    resolve_prices_for_date,
+    schedule_currency_mismatch,
 )
 from .pnd_processing import (
     build_statistic_rows,
@@ -221,23 +236,39 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         hdo_signal: str = "",
         price_vt: float = DEFAULT_PRICE_VT,
         price_nt: float = DEFAULT_PRICE_NT,
+        price_production: float = DEFAULT_PRICE_PRODUCTION,
+        price_schedule: list[dict[str, Any]] | None = None,
         on_uid_changed: Callable[[str], None] | None = None,
         defer_initial_pnd_sync: bool = False,
         enable_hdo: bool = DEFAULT_ENABLE_HDO,
         enable_readings: bool = DEFAULT_ENABLE_READINGS,
         enable_outages: bool = DEFAULT_ENABLE_OUTAGES,
         enable_pnd: bool = DEFAULT_ENABLE_PND,
-        enable_costs: bool = DEFAULT_ENABLE_COSTS,
+        enable_costs: bool | None = None,
     ) -> None:
         self._client = client
         self._hdo_signal = hdo_signal or ""
+        self._om_type = om_type or OM_TYPE_CONSUMPTION
+        # Výroba/mikrozdroj (FVE) - dodávka aktivní energie DO sítě, ne
+        # odběr z ní. HDO signály/tarify se jí netýkají a hodinová
+        # statistika se pojmenovává jinak (viz issue #24).
+        self._is_production = self._om_type in OM_TYPES_PRODUCTION
         self._price_vt = float(price_vt)
         self._price_nt = float(price_nt)
+        self._price_production = float(price_production)
+        self._price_schedule: list[dict[str, Any]] = normalize_price_schedule(price_schedule)
         self._enable_hdo = bool(enable_hdo)
         self._enable_readings = bool(enable_readings)
         self._enable_outages = bool(enable_outages)
         self._enable_pnd = bool(enable_pnd)
-        self._enable_costs = bool(enable_costs)
+        if enable_costs is None:
+            self._enable_costs = (
+                DEFAULT_ENABLE_PRODUCTION_COSTS
+                if self._is_production
+                else DEFAULT_ENABLE_COSTS
+            )
+        else:
+            self._enable_costs = bool(enable_costs)
         # Plány HDO po dnech {'YYYY-MM-DD': casy} (issue #49) - načtou se
         # líně při první aktualizaci, viz _async_update_hdo_history.
         self._hdo_store: Store[dict[str, Any]] = Store(
@@ -261,11 +292,6 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._uid = uid
         self._partner = partner
         self._anlage = anlage
-        self._om_type = om_type or OM_TYPE_CONSUMPTION
-        # Výroba/mikrozdroj (FVE) - dodávka aktivní energie DO sítě, ne
-        # odběr z ní. HDO signály/tarify se jí netýkají a hodinová
-        # statistika se pojmenovává jinak (viz issue #24).
-        self._is_production = self._om_type in OM_TYPES_PRODUCTION
         # Spotřeba a dodávka mají u MEPAS gateway oddělené assemblyCode
         # řady (issue #24) - viz pnd_assembly_code_for()/const.py.
         self._assembly_code = pnd_assembly_code_for(self._om_type)
@@ -335,6 +361,87 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER,
             name=DOMAIN,
             update_interval=timedelta(seconds=UPDATE_INTERVAL_SECONDS),
+        )
+        self._currency_mismatch: str | None = None
+        self._sync_currency_guard()
+
+    def _sync_currency_guard(self) -> None:
+        """Ověří shodu měny cenového kalendáře s měnou Home Assistantu.
+
+        Při změně měny HA (např. CZK -> EUR) pozastaví zápis nákladových
+        statistik a zobrazí oznámení, aby se nesmíchaly různé měny v jedné
+        kumulativní sumě.
+        """
+        current_currency = self._currency()
+        mismatch = (
+            schedule_currency_mismatch(self._price_schedule, current_currency)
+            if (self._enable_costs and self._price_schedule)
+            else None
+        )
+        self._currency_mismatch = mismatch
+        notif_id = f"{DOMAIN}_currency_mismatch_{self._ean}"
+        if mismatch is not None:
+            _LOGGER.error(
+                "Zápis nákladových statistik pro EAN %s pozastaven: cenový kalendář "
+                "používá měnu %s, ale Home Assistant má nastaveno %s. Otevřete "
+                "Konfigurovat a uložte aktuální ceny.",
+                mask_ean(self._ean),
+                mismatch,
+                current_currency,
+            )
+            if persistent_notification is not None and hasattr(
+                persistent_notification, "async_create"
+            ):
+                try:
+                    persistent_notification.async_create(
+                        self.hass,
+                        f"Výpočet nákladů ČEZ Distribuce ({mask_ean(self._ean)}) byl "
+                        f"pozastaven, protože cenový kalendář obsahuje měnu {mismatch}, "
+                        f"zatímco Home Assistant používá {current_currency}. Otevřete "
+                        "Nastavení → Zařízení a služby → ČEZ Distribuce → Konfigurovat "
+                        "a uložte ceny v nové měně.",
+                        title="ČEZ Distribuce: neshoda měny cenového kalendáře",
+                        notification_id=notif_id,
+                    )
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("Vytvoření oznámení o neshodě měny selhalo.", exc_info=True)
+        elif persistent_notification is not None and hasattr(
+            persistent_notification, "async_dismiss"
+        ):
+            try:
+                persistent_notification.async_dismiss(self.hass, notif_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+    @property
+    def price_schedule(self) -> list[dict[str, Any]]:
+        """Normalizovaný cenový kalendář s platností od data."""
+        return [dict(item) for item in self._price_schedule]
+
+    @property
+    def price_production(self) -> float:
+        """Základní cena za dodávku do sítě (Kč/kWh)."""
+        return self._price_production
+
+    @property
+    def currency_mismatch(self) -> str | None:
+        """Uložená měna kalendáře při neshodě s měnou HA, jinak None."""
+        return self._currency_mismatch
+
+    @property
+    def can_write_costs(self) -> bool:
+        """True, pokud lze bezpečně zapisovat nákladové/kompenzační statistiky."""
+        return self._enable_costs and self._currency_mismatch is None
+
+    def effective_prices_for(self, target_day: date | None = None) -> tuple[float, float, float]:
+        """Vrátí `(price_vt, price_nt, price_production)` platné pro daný den."""
+        day = target_day or dt_util.now().date()
+        return resolve_prices_for_date(
+            self._price_schedule,
+            day,
+            fallback_vt=self._price_vt,
+            fallback_nt=self._price_nt,
+            fallback_production=self._price_production,
         )
 
     @property
@@ -690,12 +797,11 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.pnd_first_timestamp = None
             return
 
-        if not self._is_production:
-            await self._async_refresh_pnd_derived_sensors(data)
+        await self._async_refresh_pnd_derived_sensors(data)
 
     async def _async_refresh_pnd_derived_sensors(self, data: dict[str, Any]) -> None:
         """Přepočítá odhad stavu elektroměru a měsíční/denní souhrny z Recorderu."""
-        if self._enable_readings:
+        if not self._is_production and self._enable_readings:
             try:
                 await self._async_update_meter_estimate(data.get(DATA_READINGS))
             except Exception:  # noqa: BLE001
@@ -712,7 +818,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.monthly_consumption = None
             self.last_day_consumption = None
             _LOGGER.exception(
-                "Výpočet měsíční spotřeby (celkem/VT/NT) selhal "
+                "Výpočet měsíčních a denních souhrnů selhal "
                 "(ostatní senzory tím nejsou dotčeny)."
             )
 
@@ -732,9 +838,12 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "Import hodinové spotřeby (pnd/data) selhal "
                     "(ostatní senzory tím nejsou dotčeny)."
                 )
-            if not self._is_production:
-                if not (skip_derived_if_unchanged and not updated and self.monthly_consumption is not None):
-                    await self._async_refresh_pnd_derived_sensors(data)
+            if not (
+                skip_derived_if_unchanged
+                and not updated
+                and self.monthly_consumption is not None
+            ):
+                await self._async_refresh_pnd_derived_sensors(data)
         if data or not self.needs_portal_fetch:
             self._schedule_save_portal_cache(data)
         return updated
@@ -851,7 +960,12 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not self._enable_pnd:
             return {}
         if self._is_production:
-            return {STATISTIC_PRODUCTION: self.statistic_id_for(STATISTIC_PRODUCTION)}
+            result = {STATISTIC_PRODUCTION: self.statistic_id_for(STATISTIC_PRODUCTION)}
+            if self._enable_costs:
+                result[STATISTIC_PRODUCTION_COST] = self.statistic_id_for(
+                    STATISTIC_PRODUCTION_COST
+                )
+            return result
         result: dict[str, str] = {
             STATISTIC_CONSUMPTION: self.statistic_id_for(STATISTIC_CONSUMPTION),
         }
@@ -1197,23 +1311,44 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cost_vt_stat_id = self.statistic_id_for(STATISTIC_COST_VT)
         cost_nt_stat_id = self.statistic_id_for(STATISTIC_COST_NT)
         cost_total_stat_id = self.statistic_id_for(STATISTIC_COST_TOTAL)
+        prod_cost_stat_id = self.statistic_id_for(STATISTIC_PRODUCTION_COST)
 
         stat_ids_list: list[str] = [statistic_id]
-        if not self._is_production:
+        if self._is_production:
+            if self.can_write_costs:
+                stat_ids_list.append(prod_cost_stat_id)
+        else:
             if self._enable_hdo or self._enable_costs:
                 stat_ids_list.extend((vt_stat_id, nt_stat_id))
-            if self._enable_costs:
+            if self.can_write_costs:
                 stat_ids_list.extend((cost_vt_stat_id, cost_nt_stat_id, cost_total_stat_id))
         stat_ids_to_check = tuple(stat_ids_list)
         last_stats = await self._async_get_last_statistics_batch(
             recorder, stat_ids_to_check, {"start", "sum"}
         )
         has_existing_data = bool(last_stats.get(statistic_id))
+        has_prod_cost_stats = (
+            bool(last_stats.get(prod_cost_stat_id))
+            if (self._is_production and self.can_write_costs)
+            else False
+        )
         has_vt_stats = bool(last_stats.get(vt_stat_id)) if not self._is_production else False
         has_nt_stats = bool(last_stats.get(nt_stat_id)) if not self._is_production else False
-        has_cost_vt_stats = bool(last_stats.get(cost_vt_stat_id)) if (not self._is_production and self._enable_costs) else False
-        has_cost_nt_stats = bool(last_stats.get(cost_nt_stat_id)) if (not self._is_production and self._enable_costs) else False
-        has_cost_total_stats = bool(last_stats.get(cost_total_stat_id)) if (not self._is_production and self._enable_costs) else False
+        has_cost_vt_stats = (
+            bool(last_stats.get(cost_vt_stat_id))
+            if (not self._is_production and self.can_write_costs)
+            else False
+        )
+        has_cost_nt_stats = (
+            bool(last_stats.get(cost_nt_stat_id))
+            if (not self._is_production and self.can_write_costs)
+            else False
+        )
+        has_cost_total_stats = (
+            bool(last_stats.get(cost_total_stat_id))
+            if (not self._is_production and self.can_write_costs)
+            else False
+        )
         has_all_cost_stats = (
             has_cost_vt_stats and has_cost_nt_stats and has_cost_total_stats
         )
@@ -1223,7 +1358,11 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
         needs_tariff_backfill = can_split_tariffs and (not has_vt_stats or not has_nt_stats)
-        needs_cost_backfill = self._enable_costs and can_split_tariffs and not has_all_cost_stats
+        needs_cost_backfill = (
+            (self.can_write_costs and not has_prod_cost_stats)
+            if self._is_production
+            else (self.can_write_costs and can_split_tariffs and not has_all_cost_stats)
+        )
         if has_existing_data:
             row = last_stats[statistic_id][0]
             # 'start' z get_last_statistics je epoch sekundy (float).
@@ -1472,7 +1611,10 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         existing_stat_ids: set[str] = set()
         if has_existing_data:
             existing_stat_ids.add(statistic_id)
-        if not self._is_production and can_split_tariffs:
+        if self._is_production:
+            if has_prod_cost_stats:
+                existing_stat_ids.add(prod_cost_stat_id)
+        elif can_split_tariffs:
             if has_vt_stats:
                 existing_stat_ids.add(vt_stat_id)
             if has_nt_stats:
@@ -1512,6 +1654,48 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._schedule_save_pnd_state()
 
         if self._is_production:
+            self._latest_pnd_batch[STATISTIC_PRODUCTION] = {
+                ts: round(max(float(val), 0.0), 4) for ts, val in hourly_buckets.items()
+            }
+            if not self.can_write_costs:
+                return True
+
+            comp_source = dict(hourly_buckets)
+            if (
+                not has_prod_cost_stats
+                and has_existing_data
+                and self.pnd_first_timestamp is not None
+                and self.pnd_first_timestamp < oldest_hour_start
+            ):
+                prior_prod = await self._async_read_stat_rows(
+                    recorder,
+                    statistic_id,
+                    self.pnd_first_timestamp,
+                    oldest_hour_start - timedelta(seconds=1),
+                )
+                for ts, state, _ in prior_prod:
+                    if state is not None:
+                        comp_source.setdefault(ts, max(state, 0.0))
+
+            prod_costs = calculate_hourly_production_compensation(
+                comp_source,
+                self._price_production,
+                price_schedule=self._price_schedule,
+                to_local=dt_util.as_local,
+            )
+            currency = self._currency()
+            await self._async_write_external_statistic(
+                recorder,
+                prod_cost_stat_id,
+                f"ČEZ kompenzace za dodávku {self._ean}",
+                prod_costs,
+                unit_of_measurement=currency,
+                unit_class=None,
+                force_write=force_write,
+                prefetched=prefetched,
+                known_empty=not has_prod_cost_stats,
+            )
+            self._latest_pnd_batch[STATISTIC_PRODUCTION_COST] = dict(prod_costs)
             return True
 
         self._latest_pnd_batch[STATISTIC_CONSUMPTION] = {
@@ -1598,10 +1782,10 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._latest_pnd_batch[STATISTIC_CONSUMPTION_VT] = dict(hourly_vt)
         self._latest_pnd_batch[STATISTIC_CONSUMPTION_NT] = dict(hourly_nt)
 
-        if not self._enable_costs:
+        if not self.can_write_costs:
             return True
 
-        # Nákladové statistiky VT / NT / celkem podle cen z konfigurace.
+        # Nákladové statistiky VT / NT / celkem podle cen z konfigurace / cenového kalendáře.
         cost_source_vt = dict(hourly_vt)
         cost_source_nt = dict(hourly_nt)
         min_tariff_hour = min(cost_source_vt) if cost_source_vt else oldest_hour_start
@@ -1632,7 +1816,12 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     cost_source_nt.setdefault(ts, max(state, 0.0))
 
         costs_vt, costs_nt, costs_total = calculate_hourly_costs(
-            cost_source_vt, cost_source_nt, self._price_vt, self._price_nt
+            cost_source_vt,
+            cost_source_nt,
+            self._price_vt,
+            self._price_nt,
+            price_schedule=self._price_schedule,
+            to_local=dt_util.as_local,
         )
         currency = self._currency()
         await self._async_write_external_statistic(
@@ -1678,28 +1867,170 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         *,
         days: int = 30,
         recalculate_costs_only: bool = False,
-    ) -> None:
-        """Zpětně přepočítá statistiky VT/NT a/nebo náklady za posledních `days` dní.
+        start_date: date | None = None,
+        end_date: date | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Zpětně přepočítá statistiky VT/NT, náklady nebo kompenzaci za dodávku.
 
-        Volá se ze služby `cez_distribuce.recalculate_statistics` (např. po opravě zadaných
-        cen elektřiny nebo změně HDO signálu v možnostech integrace).
+        Volá se ze služby `cez_distribuce.recalculate_statistics` (např. po změně
+        cen, cenového kalendáře nebo HDO signálu). Podporuje relativní `days` i
+        přesné kalendářové rozmezí `start_date`..`end_date` a bezpečný náhled
+        `dry_run=True` bez zápisu do databáze Recorderu.
         """
-        if self._is_production or not self._enable_pnd:
-            _LOGGER.info(
-                "Přepočet tarifů/nákladů se pro výrobní EAN %s přeskočí.",
-                self._ean,
-            )
-            return
+        masked = mask_ean(self._ean)
+        if not self._enable_pnd:
+            return {
+                "ean": masked,
+                "status": "skipped",
+                "reason": "pnd_disabled",
+                "dry_run": dry_run,
+            }
 
         async with self._pnd_lock:
             now = datetime.now(timezone.utc)
-            clamped_days = max(1, min(int(days), 365 * MAX_BACKFILL_YEARS))
-            start_utc = (now - timedelta(days=clamped_days)).replace(
-                minute=0, second=0, microsecond=0
-            )
+            if start_date is not None and end_date is not None:
+                local_tz = dt_util.now().tzinfo
+                start_local = datetime(
+                    start_date.year, start_date.month, start_date.day, 0, 0, 0, tzinfo=local_tz
+                )
+                end_exclusive_day = end_date + timedelta(days=1)
+                end_local = datetime(
+                    end_exclusive_day.year,
+                    end_exclusive_day.month,
+                    end_exclusive_day.day,
+                    0,
+                    0,
+                    0,
+                    tzinfo=local_tz,
+                )
+                start_utc = start_local.astimezone(timezone.utc)
+                end_utc: datetime | None = end_local.astimezone(timezone.utc)
+            else:
+                clamped_days = max(1, min(int(days), 365 * MAX_BACKFILL_YEARS))
+                start_utc = (now - timedelta(days=clamped_days)).replace(
+                    minute=0, second=0, microsecond=0
+                )
+                end_utc = None
+
             signals_data = (self.data or {}).get(DATA_SIGNALS)
+            currency = self._currency()
+            base_summary: dict[str, Any] = {
+                "ean": masked,
+                "is_production": self._is_production,
+                "dry_run": dry_run,
+                "recalculate_costs_only": recalculate_costs_only,
+                "start": start_utc.isoformat(),
+                "end": end_utc.isoformat() if end_utc is not None else now.isoformat(),
+                "currency": currency,
+            }
+
+            if self._is_production:
+                if recalculate_costs_only:
+                    if not self._enable_costs:
+                        return {**base_summary, "status": "skipped", "reason": "costs_disabled"}
+                    if self._currency_mismatch is not None:
+                        return {
+                            **base_summary,
+                            "status": "skipped",
+                            "reason": f"currency_mismatch:{self._currency_mismatch}",
+                        }
+                    recorder = get_instance(self.hass)
+                    prod_stat_id = self.statistic_id_for(STATISTIC_PRODUCTION)
+                    prod_cost_id = self.statistic_id_for(STATISTIC_PRODUCTION_COST)
+                    prefetch_start = start_utc - timedelta(hours=1)
+                    prefetched_map = await self._async_prefetch_stat_rows(
+                        recorder, {prod_stat_id, prod_cost_id}, prefetch_start
+                    )
+                    hourly_prod = {
+                        ts: max(state, 0.0)
+                        for ts, state, _ in prefetched_map.get(prod_stat_id, [])
+                        if ts >= start_utc
+                        and (end_utc is None or ts < end_utc)
+                        and state is not None
+                    }
+                    if not hourly_prod:
+                        _LOGGER.warning(
+                            "Přepočet kompenzace pro %s: v zadaném období neexistují statistiky dodávky.",
+                            masked,
+                        )
+                        return {
+                            **base_summary,
+                            "status": "skipped",
+                            "reason": "no_source_statistics",
+                            "hours": 0,
+                        }
+                    prod_costs = calculate_hourly_production_compensation(
+                        hourly_prod,
+                        self._price_production,
+                        price_schedule=self._price_schedule,
+                        to_local=dt_util.as_local,
+                    )
+                    summary = {
+                        **base_summary,
+                        "status": "preview" if dry_run else "completed",
+                        "hours": len(prod_costs),
+                        "production_kwh": round(sum(hourly_prod.values()), 3),
+                        "production_compensation": round(sum(prod_costs.values()), 2),
+                    }
+                    if dry_run:
+                        return summary
+                    prefetched = (prefetch_start, prefetched_map)
+                    await self._async_write_external_statistic(
+                        recorder,
+                        prod_cost_id,
+                        f"ČEZ kompenzace za dodávku {self._ean}",
+                        prod_costs,
+                        unit_of_measurement=currency,
+                        unit_class=None,
+                        prefetched=prefetched,
+                    )
+                    self._latest_pnd_batch = {
+                        STATISTIC_PRODUCTION_COST: dict(prod_costs),
+                    }
+                    await self._async_update_monthly_consumption(signals_data)
+                    if self.data is not None:
+                        self.async_set_updated_data(self.data)
+                    return summary
+
+                if dry_run:
+                    recorder = get_instance(self.hass)
+                    prod_stat_id = self.statistic_id_for(STATISTIC_PRODUCTION)
+                    existing = await self._async_read_stat_rows(
+                        recorder, prod_stat_id, start_utc, end_utc
+                    )
+                    return {
+                        **base_summary,
+                        "status": "preview",
+                        "hours": len(existing),
+                    }
+                if not (self._partner and self._anlage):
+                    _LOGGER.warning(
+                        "Přepočet statistik pro %s nelze spustit - chybí metadata partner/anlage.",
+                        masked,
+                    )
+                    return {**base_summary, "status": "skipped", "reason": "missing_metadata"}
+                await self._async_update_pnd_statistics(
+                    signals_data, force_fetch_start=start_utc
+                )
+                await self._async_update_monthly_consumption(signals_data)
+                if self.data is not None:
+                    self.async_set_updated_data(self.data)
+                return {
+                    **base_summary,
+                    "status": "completed",
+                    "hours": len(self._latest_pnd_batch.get(STATISTIC_PRODUCTION, {})),
+                }
 
             if recalculate_costs_only:
+                if not self._enable_costs:
+                    return {**base_summary, "status": "skipped", "reason": "costs_disabled"}
+                if self._currency_mismatch is not None:
+                    return {
+                        **base_summary,
+                        "status": "skipped",
+                        "reason": f"currency_mismatch:{self._currency_mismatch}",
+                    }
                 recorder = get_instance(self.hass)
                 vt_stat_id = self.statistic_id_for(STATISTIC_CONSUMPTION_VT)
                 nt_stat_id = self.statistic_id_for(STATISTIC_CONSUMPTION_NT)
@@ -1716,25 +2047,49 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 hourly_vt = {
                     ts: max(state, 0.0)
                     for ts, state, _ in prefetched_map.get(vt_stat_id, [])
-                    if ts >= start_utc and state is not None
+                    if ts >= start_utc
+                    and (end_utc is None or ts < end_utc)
+                    and state is not None
                 }
                 hourly_nt = {
                     ts: max(state, 0.0)
                     for ts, state, _ in prefetched_map.get(nt_stat_id, [])
-                    if ts >= start_utc and state is not None
+                    if ts >= start_utc
+                    and (end_utc is None or ts < end_utc)
+                    and state is not None
                 }
                 if not hourly_vt and not hourly_nt:
                     _LOGGER.warning(
-                        "Přepočet nákladů pro %s: za posledních %d dní neexistují "
+                        "Přepočet nákladů pro %s: v zadaném období neexistují "
                         "statistiky VT/NT.",
-                        self._ean,
-                        clamped_days,
+                        masked,
                     )
-                    return
+                    return {
+                        **base_summary,
+                        "status": "skipped",
+                        "reason": "no_source_statistics",
+                        "hours": 0,
+                    }
                 costs_vt, costs_nt, costs_total = calculate_hourly_costs(
-                    hourly_vt, hourly_nt, self._price_vt, self._price_nt
+                    hourly_vt,
+                    hourly_nt,
+                    self._price_vt,
+                    self._price_nt,
+                    price_schedule=self._price_schedule,
+                    to_local=dt_util.as_local,
                 )
-                currency = self._currency()
+                summary = {
+                    **base_summary,
+                    "status": "preview" if dry_run else "completed",
+                    "hours": len(costs_total),
+                    "vt_kwh": round(sum(hourly_vt.values()), 3),
+                    "nt_kwh": round(sum(hourly_nt.values()), 3),
+                    "cost_vt": round(sum(costs_vt.values()), 2),
+                    "cost_nt": round(sum(costs_nt.values()), 2),
+                    "cost_total": round(sum(costs_total.values()), 2),
+                }
+                if dry_run:
+                    return summary
                 prefetched = (prefetch_start, prefetched_map)
                 await self._async_write_external_statistic(
                     recorder,
@@ -1769,20 +2124,36 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     STATISTIC_COST_TOTAL: dict(costs_total),
                 }
             else:
+                if dry_run:
+                    recorder = get_instance(self.hass)
+                    existing = await self._async_read_stat_rows(
+                        recorder, self._statistic_id(), start_utc, end_utc
+                    )
+                    return {
+                        **base_summary,
+                        "status": "preview",
+                        "hours": len(existing),
+                    }
                 if not (self._partner and self._anlage):
                     _LOGGER.warning(
                         "Přepočet statistik pro %s nelze spustit - chybí metadata partner/anlage.",
-                        self._ean,
+                        masked,
                     )
-                    return
+                    return {**base_summary, "status": "skipped", "reason": "missing_metadata"}
                 await self._async_update_pnd_statistics(
                     signals_data, force_fetch_start=start_utc
                 )
                 await self._async_update_meter_estimate((self.data or {}).get(DATA_READINGS))
+                summary = {
+                    **base_summary,
+                    "status": "completed",
+                    "hours": len(self._latest_pnd_batch.get(STATISTIC_CONSUMPTION, {})),
+                }
 
             await self._async_update_monthly_consumption(signals_data)
             if self.data is not None:
                 self.async_set_updated_data(self.data)
+            return summary
 
     async def _async_find_old_statistic_gap(
         self,
@@ -1996,8 +2367,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     async def _async_update_monthly_consumption(self, signals_data: Any = None) -> None:
-        """Spočítá spotřebu a náklady (celkem, VT, NT) za aktuální měsíc, minulý
-        měsíc a poslední kompletní kalendářní den.
+        """Spočítá spotřebu / dodávku a náklady / kompenzaci za aktuální měsíc,
+        minulý měsíc a poslední kompletní kalendářní den včetně pokrytí hodin.
 
         Všechny souhrny se počítají z jednoho dotazu na Recorder překrytého
         čerstvou dávkou (`_latest_pnd_batch`), takže entity mají přesná čísla
@@ -2009,22 +2380,44 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
 
         now_local = dt_util.now()
+        now_utc = now_local.astimezone(timezone.utc)
         month_start_local = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         month_start_utc = month_start_local.astimezone(timezone.utc)
+        next_month_start_local = (month_start_local + timedelta(days=32)).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+        next_month_start_utc = next_month_start_local.astimezone(timezone.utc)
         prev_month_start_local = (month_start_local - timedelta(days=1)).replace(
             day=1, hour=0, minute=0, second=0, microsecond=0
         )
         prev_month_start_utc = prev_month_start_local.astimezone(timezone.utc)
         end_utc = self.last_pnd_timestamp
 
-        stat_ids_by_key = {
-            STATISTIC_CONSUMPTION: self.statistic_id_for(STATISTIC_CONSUMPTION),
-            STATISTIC_CONSUMPTION_VT: self.statistic_id_for(STATISTIC_CONSUMPTION_VT),
-            STATISTIC_CONSUMPTION_NT: self.statistic_id_for(STATISTIC_CONSUMPTION_NT),
-            STATISTIC_COST_TOTAL: self.statistic_id_for(STATISTIC_COST_TOTAL),
-            STATISTIC_COST_VT: self.statistic_id_for(STATISTIC_COST_VT),
-            STATISTIC_COST_NT: self.statistic_id_for(STATISTIC_COST_NT),
-        }
+        cur_expected_end = min(next_month_start_utc, now_utc)
+        cur_expected_hours = max(
+            0, int((cur_expected_end - month_start_utc).total_seconds() // 3600)
+        )
+        prev_expected_hours = max(
+            0, int((month_start_utc - prev_month_start_utc).total_seconds() // 3600)
+        )
+
+        if self._is_production:
+            stat_ids_by_key: dict[str, str] = {
+                STATISTIC_PRODUCTION: self.statistic_id_for(STATISTIC_PRODUCTION),
+            }
+            if self._enable_costs:
+                stat_ids_by_key[STATISTIC_PRODUCTION_COST] = self.statistic_id_for(
+                    STATISTIC_PRODUCTION_COST
+                )
+        else:
+            stat_ids_by_key = {
+                STATISTIC_CONSUMPTION: self.statistic_id_for(STATISTIC_CONSUMPTION),
+                STATISTIC_CONSUMPTION_VT: self.statistic_id_for(STATISTIC_CONSUMPTION_VT),
+                STATISTIC_CONSUMPTION_NT: self.statistic_id_for(STATISTIC_CONSUMPTION_NT),
+                STATISTIC_COST_TOTAL: self.statistic_id_for(STATISTIC_COST_TOTAL),
+                STATISTIC_COST_VT: self.statistic_id_for(STATISTIC_COST_VT),
+                STATISTIC_COST_NT: self.statistic_id_for(STATISTIC_COST_NT),
+            }
         series: dict[str, dict[datetime, float]] = {key: {} for key in stat_ids_by_key}
 
         if prev_month_start_utc < end_utc:
@@ -2053,17 +2446,22 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if prev_month_start_utc <= start < end_utc:
                         target[start] = max(float(val), 0.0)
 
-        lookup = ScheduleLookup(self._hdo_history or {})
+        primary_key = STATISTIC_PRODUCTION if self._is_production else STATISTIC_CONSUMPTION
+        lookup = ScheduleLookup(self._hdo_history or {}) if not self._is_production else ScheduleLookup({})
         is_single_tariff = (
-            not self._hdo_signal
+            not self._is_production
+            and not self._hdo_signal
             and isinstance(signals_data, dict)
             and not (signals_data.get("signals") or [])
         )
         has_tariff_support = (
-            bool(series[STATISTIC_CONSUMPTION_VT])
-            or bool(series[STATISTIC_CONSUMPTION_NT])
-            or bool(lookup)
-            or is_single_tariff
+            not self._is_production
+            and (
+                bool(series.get(STATISTIC_CONSUMPTION_VT))
+                or bool(series.get(STATISTIC_CONSUMPTION_NT))
+                or bool(lookup)
+                or is_single_tariff
+            )
         )
 
         def _summarize(
@@ -2082,15 +2480,35 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ]:
             total_map = {
                 ts: val
-                for ts, val in series[STATISTIC_CONSUMPTION].items()
+                for ts, val in series[primary_key].items()
                 if period_start_utc <= ts < period_end_utc
             }
             hours_count = len(total_map)
             if hours_count == 0:
                 if not allow_empty_zero:
                     return 0, None, None, None, None, None, None
+                if self._is_production:
+                    c_zero = 0.0 if self._enable_costs else None
+                    return 0, 0.0, None, None, c_zero, None, None
                 z = 0.0 if has_tariff_support else None
                 return 0, 0.0, z, z, z, z, z
+
+            total_kwh = round(sum(total_map.values()), 3)
+            if self._is_production:
+                cost_total: float | None = None
+                if self._enable_costs:
+                    prod_cost_map = series.get(STATISTIC_PRODUCTION_COST, {})
+                    if all(ts in prod_cost_map for ts in total_map):
+                        cost_total = round(sum(prod_cost_map[ts] for ts in total_map), 2)
+                    elif self._currency_mismatch is None:
+                        comp = calculate_hourly_production_compensation(
+                            total_map,
+                            self._price_production,
+                            price_schedule=self._price_schedule,
+                            to_local=dt_util.as_local,
+                        )
+                        cost_total = round(sum(comp.values()), 2)
+                return hours_count, total_kwh, None, None, cost_total, None, None
 
             vt_map = series[STATISTIC_CONSUMPTION_VT]
             nt_map = series[STATISTIC_CONSUMPTION_NT]
@@ -2098,11 +2516,14 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             cost_nt_map = series[STATISTIC_COST_NT]
             cost_total_map = series[STATISTIC_COST_TOTAL]
 
-            total_kwh = round(sum(total_map.values()), 3)
             vt_kwh: float | None = None
             nt_kwh: float | None = None
+            period_vt_hourly: dict[datetime, float] | None = None
+            period_nt_hourly: dict[datetime, float] | None = None
             if all(ts in vt_map and ts in nt_map for ts in total_map):
-                raw_nt = sum(nt_map[ts] for ts in total_map)
+                period_vt_hourly = {ts: vt_map[ts] for ts in total_map}
+                period_nt_hourly = {ts: nt_map[ts] for ts in total_map}
+                raw_nt = sum(period_nt_hourly.values())
                 nt_kwh = min(round(raw_nt, 3), total_kwh)
                 vt_kwh = round(max(total_kwh - nt_kwh, 0.0), 3)
             elif lookup:
@@ -2113,12 +2534,14 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     nt_kwh = min(round(split.nt_kwh, 3), total_kwh)
                     vt_kwh = round(max(total_kwh - nt_kwh, 0.0), 3)
             elif is_single_tariff:
+                period_vt_hourly = dict(total_map)
+                period_nt_hourly = {ts: 0.0 for ts in total_map}
                 vt_kwh = total_kwh
                 nt_kwh = 0.0
 
             cost_vt: float | None = None
             cost_nt: float | None = None
-            cost_total: float | None = None
+            cost_total = None
             if all(
                 ts in cost_vt_map and ts in cost_nt_map and ts in cost_total_map
                 for ts in total_map
@@ -2126,9 +2549,28 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 cost_vt = round(sum(cost_vt_map[ts] for ts in total_map), 2)
                 cost_nt = round(sum(cost_nt_map[ts] for ts in total_map), 2)
                 cost_total = round(cost_vt + cost_nt, 2)
-            elif vt_kwh is not None and nt_kwh is not None:
-                cost_vt = round(vt_kwh * self._price_vt, 2)
-                cost_nt = round(nt_kwh * self._price_nt, 2)
+            elif (
+                period_vt_hourly is not None
+                and period_nt_hourly is not None
+                and self._currency_mismatch is None
+            ):
+                c_vt, c_nt, _ = calculate_hourly_costs(
+                    period_vt_hourly,
+                    period_nt_hourly,
+                    self._price_vt,
+                    self._price_nt,
+                    price_schedule=self._price_schedule,
+                    to_local=dt_util.as_local,
+                )
+                cost_vt = round(sum(c_vt.values()), 2)
+                cost_nt = round(sum(c_nt.values()), 2)
+                cost_total = round(cost_vt + cost_nt, 2)
+            elif vt_kwh is not None and nt_kwh is not None and self._currency_mismatch is None:
+                eff_vt, eff_nt, _ = self.effective_prices_for(
+                    dt_util.as_local(period_start_utc).date()
+                )
+                cost_vt = round(vt_kwh * eff_vt, 2)
+                cost_nt = round(nt_kwh * eff_nt, 2)
                 cost_total = round(cost_vt + cost_nt, 2)
 
             return hours_count, total_kwh, vt_kwh, nt_kwh, cost_total, cost_vt, cost_nt
@@ -2136,7 +2578,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cur_h, cur_tot, cur_vt, cur_nt, cur_c_tot, cur_c_vt, cur_c_nt = _summarize(
             month_start_utc, end_utc, allow_empty_zero=True
         )
-        _, prev_tot, prev_vt, prev_nt, prev_c_tot, prev_c_vt, prev_c_nt = _summarize(
+        prev_h, prev_tot, prev_vt, prev_nt, prev_c_tot, prev_c_vt, prev_c_nt = _summarize(
             prev_month_start_utc, min(month_start_utc, end_utc), allow_empty_zero=False
         )
 
@@ -2145,6 +2587,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "month_start": month_start_local,
             "data_until": end_utc,
             "hours": cur_h,
+            "expected_hours": cur_expected_hours,
+            "complete": cur_h > 0 and cur_h >= cur_expected_hours,
             "total_kwh": cur_tot,
             "vt_kwh": cur_vt,
             "nt_kwh": cur_nt,
@@ -2153,6 +2597,9 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "cost_nt": cur_c_nt,
             "currency": self._currency(),
             "prev_month": prev_month_start_local.strftime("%Y-%m"),
+            "prev_hours": prev_h,
+            "prev_expected_hours": prev_expected_hours,
+            "prev_complete": prev_h > 0 and prev_h >= prev_expected_hours,
             "prev_total_kwh": prev_tot,
             "prev_vt_kwh": prev_vt,
             "prev_nt_kwh": prev_nt,
@@ -2165,7 +2612,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # jsou <= end_utc). Používá stejný už načtený `series` bez dalšího DB dotazu.
         local_tz = month_start_local.tzinfo
         candidate_days = sorted(
-            {dt_util.as_local(ts).date() for ts in series[STATISTIC_CONSUMPTION]},
+            {dt_util.as_local(ts).date() for ts in series[primary_key]},
             reverse=True,
         )
         last_day_info: dict[str, Any] | None = None
@@ -2180,6 +2627,9 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             day_start_utc = day_start_local.astimezone(timezone.utc)
             day_end_utc = day_end_local.astimezone(timezone.utc)
             if day_end_utc <= end_utc:
+                day_expected_hours = max(
+                    0, int((day_end_utc - day_start_utc).total_seconds() // 3600)
+                )
                 d_h, d_tot, d_vt, d_nt, d_c_tot, d_c_vt, d_c_nt = _summarize(
                     day_start_utc, day_end_utc, allow_empty_zero=False
                 )
@@ -2189,6 +2639,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "day_start": day_start_local,
                         "data_until": day_end_utc,
                         "hours": d_h,
+                        "expected_hours": day_expected_hours,
+                        "complete": d_h >= day_expected_hours > 0,
                         "total_kwh": d_tot,
                         "vt_kwh": d_vt,
                         "nt_kwh": d_nt,
@@ -2200,9 +2652,11 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     break
         self.last_day_consumption = last_day_info
         _LOGGER.debug(
-            "Měsíční spotřeba (%s, %d h do %s): celkem=%.3f kWh, VT=%s kWh, NT=%s kWh.",
+            "Měsíční %s (%s, %d/%d h do %s): celkem=%.3f kWh, VT=%s kWh, NT=%s kWh.",
+            "dodávka" if self._is_production else "spotřeba",
             self.monthly_consumption["month"],
             cur_h,
+            cur_expected_hours,
             end_utc.isoformat(),
             cur_tot or 0.0,
             f"{cur_vt:.3f}" if cur_vt is not None else "-",

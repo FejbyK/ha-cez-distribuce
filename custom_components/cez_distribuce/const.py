@@ -9,10 +9,16 @@ CONF_EAN = "ean"
 CONF_HDO_SIGNAL = "hdo_signal"
 CONF_PRICE_VT = "price_vt"
 CONF_PRICE_NT = "price_nt"
+CONF_PRICE_PRODUCTION = "price_production"
+CONF_PRICE_VALID_FROM = "price_valid_from"
+CONF_PRICE_SCHEDULE = "price_schedule"
 DEFAULT_PRICE_VT = 3.30
 DEFAULT_PRICE_NT = 2.60
+DEFAULT_PRICE_PRODUCTION = 0.0
 
-# Přepínače volitelných funkcí integrace (zpětně kompatibilní výchozí hodnota True).
+# Přepínače volitelných funkcí integrace (zpětně kompatibilní výchozí hodnota True;
+# u výroby/FVE jsou náklady/kompenzace ve výchozím stavu vypnuté, aby se u stávajících
+# instalací bez zadané výkupní ceny nevytvářely prázdné/nulové statistiky).
 CONF_ENABLE_HDO = "enable_hdo"
 CONF_ENABLE_READINGS = "enable_readings"
 CONF_ENABLE_OUTAGES = "enable_outages"
@@ -24,6 +30,7 @@ DEFAULT_ENABLE_READINGS = True
 DEFAULT_ENABLE_OUTAGES = True
 DEFAULT_ENABLE_PND = True
 DEFAULT_ENABLE_COSTS = True
+DEFAULT_ENABLE_PRODUCTION_COSTS = False
 
 # Logické podskupiny zařízení v HA (propojené přes via_device na hlavní
 # elektroměr, aby 25+ entit nebylo v jednom nepřehledném seznamu).
@@ -107,9 +114,18 @@ STATISTIC_COST_VT = "cost_vt"
 STATISTIC_COST_NT = "cost_nt"
 STATISTIC_COST_TOTAL = "cost_total"
 STATISTIC_PRODUCTION = "production"
+STATISTIC_PRODUCTION_COST = "production_cost"
 
 # Služby Home Assistantu
 SERVICE_RECALCULATE_STATISTICS = "recalculate_statistics"
+
+
+def mask_ean(ean: str) -> str:
+    """Zamaskuje EAN pro bezpečné diagnostické výpisy (např. 8591********6789)."""
+    clean = str(ean or "").strip()
+    if len(clean) >= 8:
+        return f"{clean[:4]}{'*' * (len(clean) - 8)}{clean[-4:]}"
+    return "********"
 
 # --- MEPAS / AWS Gateway (appka "Proud") - hodinová/15min spotřeba --------
 #
@@ -123,6 +139,8 @@ MEPAS_TOKEN_URL = "https://mepas.cez.cz/cas/oidc/accessToken"
 MEPAS_CLIENT_ID = "9T07rTQVB5ITpkeX.dip.proud.padm.ext.zak.prod.v1"
 MEPAS_SCOPE = "openid"
 MEPAS_LOGIN_REDIRECT_URI = "cda://validation/"
+# Proaktivní obnova MEPAS tokenu o tolik sekund dříve, než vyprší jeho platnost.
+MEPAS_TOKEN_EXPIRY_MARGIN_SECONDS = 60
 
 AWS_API_GATEWAY_STATIC_URL = "https://prodng.cezdis-cloudapps.net"
 
