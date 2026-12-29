@@ -63,26 +63,24 @@ directly for the Energy dashboard.**
 
 ---
 
+<!-- ha-marketplace:exclude-start -->
 ## Quick Installation
 
 [![Open repository in Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=FejbyK&repository=ha-cez-distribuce&category=integration)
 
-1. Click the **Open repository in Marketplace** button above *(or in HA go to **Settings → Marketplace → Add from
-   link** → `https://github.com/FejbyK/ha-cez-distribuce`; custom repositories require a linked GitHub account)*.
+1. Click the **Open repository in Marketplace** button above *(or in HA go to **Settings → Marketplace → Add from link** → `https://github.com/FejbyK/ha-cez-distribuce`; custom repositories require a linked GitHub account)*.
 2. Install **ČEZ Distribuce** *(restart Home Assistant on older HA versions)*.
-3. Add the integration under **Settings → Devices & services → Add integration → ČEZ Distribuce** and sign in with
-   your [dip.cezdistribuce.cz](https://dip.cezdistribuce.cz/) account.
+3. Add the integration under **Settings → Devices & services → Add integration → ČEZ Distribuce** and sign in with your [dip.cezdistribuce.cz](https://dip.cezdistribuce.cz/) account.
 
+*(Manual installation: copy the `custom_components/cez_distribuce` directory into `config/custom_components/` and restart Home Assistant.)*
+
+<!-- ha-marketplace:exclude-end -->
 <details>
-<summary>Manual installation and setup tips</summary>
+<summary>Setup tips</summary>
 
-- **Manual installation**: copy the `custom_components/cez_distribuce` directory into `config/custom_components/` and
-  restart Home Assistant.
-- **Sign-in**: uses your [dip.cezdistribuce.cz](https://dip.cezdistribuce.cz/) email and password (Google/Apple sign-in
-  is not supported).
+- **Adding the integration**: go to **Settings → Devices & services → Add integration → ČEZ Distribuce** and sign in with your [dip.cezdistribuce.cz](https://dip.cezdistribuce.cz/) email and password *(Google/Apple sign-in is not supported)*.
 - **Multiple supply points**: add each supply point (EAN) as a separate entry via **Add entry**.
-- **Changing VT/NT prices, feed-in price, or HDO signal**: anytime via **Configure** on the entry (including an optional
-  effective date for a price schedule; the integration reloads automatically).
+- **Changing VT/NT prices, feed-in price, or HDO signal**: anytime via **Configure** on the entry (including an optional effective date for a price schedule; the integration reloads automatically).
 - **Changing password**: via **⋮ → Reconfigure** (or automatically when prompted to re-authenticate).
 
 </details>

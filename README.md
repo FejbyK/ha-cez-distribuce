@@ -62,26 +62,24 @@
 
 ---
 
+<!-- ha-marketplace:exclude-start -->
 ## Rychlá instalace
 
 [![Otevřít repozitář v Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=FejbyK&repository=ha-cez-distribuce&category=integration)
 
-1. Klikněte na tlačítko **Otevřít repozitář v Marketplace** nahoře *(nebo v HA: **Nastavení → Marketplace → Přidat z
-   odkazu** → `https://github.com/FejbyK/ha-cez-distribuce`; vlastní repozitář vyžaduje propojený GitHub účet)*.
+1. Klikněte na tlačítko **Otevřít repozitář v Marketplace** nahoře *(nebo v HA: **Nastavení → Marketplace → Přidat z odkazu** → `https://github.com/FejbyK/ha-cez-distribuce`; vlastní repozitář vyžaduje propojený GitHub účet)*.
 2. Nainstalujte **ČEZ Distribuce** *(u starších verzí HA restartujte Home Assistant)*.
-3. Přidejte integraci v **Nastavení → Zařízení a služby → Přidat integraci → ČEZ Distribuce** a přihlaste se účtem
-   z [dip.cezdistribuce.cz](https://dip.cezdistribuce.cz/).
+3. Přidejte integraci v **Nastavení → Zařízení a služby → Přidat integraci → ČEZ Distribuce** a přihlaste se účtem z [dip.cezdistribuce.cz](https://dip.cezdistribuce.cz/).
 
+*(Ruční instalace: zkopírujte složku `custom_components/cez_distribuce` do `config/custom_components/` a restartujte Home Assistant.)*
+
+<!-- ha-marketplace:exclude-end -->
 <details>
-<summary>Ruční instalace a tipy k nastavení</summary>
+<summary>Tipy k nastavení</summary>
 
-- **Ruční instalace**: zkopírujte složku `custom_components/cez_distribuce` do `config/custom_components/` a restartujte
-  Home Assistant.
-- **Přihlášení**: funguje e-mail a heslo portálu [dip.cezdistribuce.cz](https://dip.cezdistribuce.cz/) (přihlášení přes
-  Google/Apple není podporováno).
+- **Přidání integrace**: v **Nastavení → Zařízení a služby → Přidat integraci → ČEZ Distribuce** se přihlaste e-mailem a heslem portálu [dip.cezdistribuce.cz](https://dip.cezdistribuce.cz/) *(přihlášení přes Google/Apple není podporováno)*.
 - **Více odběrných míst**: každé OM (EAN) přidejte jako další položku přes **Přidat položku**.
-- **Změna cen VT/NT, výkupní ceny nebo HDO signálu**: kdykoliv přes **Konfigurovat** u dané položky (včetně volitelného
-  data platnosti nového ceníku; integrace se sama znovu načte).
+- **Změna cen VT/NT, výkupní ceny nebo HDO signálu**: kdykoliv přes **Konfigurovat** u dané položky (včetně volitelného data platnosti nového ceníku; integrace se sama znovu načte).
 - **Změna hesla**: přes **⋮ → Překonfigurovat** (nebo automaticky při výzvě k re-autorizaci).
 
 </details>
