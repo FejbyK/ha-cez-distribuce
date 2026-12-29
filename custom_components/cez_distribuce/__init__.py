@@ -62,6 +62,8 @@ from .const import (
     CONF_OM_TYPE,
     CONF_PARTNER,
     CONF_PASSWORD,
+    CONF_PND_DEVICE_SET_ID,
+    CONF_PND_ELECTROMETER_ID,
     CONF_PORTAL_ENVIRONMENT,
     CONF_PORTAL_PARTNER,
     CONF_PRICE_NT,
@@ -575,6 +577,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         enable_outages=enable_outages,
         enable_pnd=enable_pnd,
         enable_costs=enable_costs,
+        pnd_device_set_id=entry.data.get(CONF_PND_DEVICE_SET_ID),
+        pnd_electrometer_id=entry.data.get(CONF_PND_ELECTROMETER_ID),
     )
 
     # Rychlá cesta při restartu HA: pokud existuje lokální cache portálových dat,

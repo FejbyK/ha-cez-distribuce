@@ -164,7 +164,8 @@ data:
 <summary>Troubleshooting, polling intervals, and diagnostics</summary>
 
 - **Diagnostics**: use **Settings → Devices & services → ČEZ Distribuce → ⋮ → Download diagnostics** to export a redacted JSON snapshot with config, coordinator state, HDO history summary, and `pnd/status`.
-- **Polling intervals**: portal data (HDO, readings, outages) every hour; MEPAS every 4 hours once yesterday's data is available + daily gap check over the last 62 days.
+- **Polling intervals & resilience**: portal data (HDO, readings, outages) every hour; MEPAS every 4 hours once yesterday's data is available + daily gap check over the last 62 days. Transient network errors, timeouts, and HTTP 429/502–504 are automatically retried with a short backoff.
+- **PND web portal fallback**: if the MEPAS API returns HTTP 403 *(for example on energy-sharing / EDC accounts)*, the integration automatically falls back to a dedicated CAS SSO session against [pnd.cezdistribuce.cz](https://pnd.cezdistribuce.cz/) and fetches the 15-minute profile in 30-day chunks *(including DST transition handling; the active source is exposed in the `pnd_zdroj_dat` diagnostic attribute)*.
 - **HDO history**: stores daily switching schedules up to 400 days back and computes exact NT/VT minute ratios for every 15-minute interval (including DST transitions).
 
 | Issue | Solution |

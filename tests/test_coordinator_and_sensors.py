@@ -2237,5 +2237,634 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decoded.get("exp"), 1893456000)
         self.assertEqual(self.cez_api._decode_jwt_claims("not-a-jwt"), {})
 
+    async def test_api_client_transient_retries_and_mepas_forbidden(self) -> None:
+        """_mepas_request a _request_with_retry opakují timeout/503 a ne 400."""
+        import json
+
+        class _FakeResp:
+            def __init__(
+                self,
+                status: int,
+                body: str,
+                url: str,
+                content_type: str = "application/json",
+            ) -> None:
+                self.status = status
+                self._body = body
+                self.url = url
+                self.headers = {"Content-Type": content_type}
+                self.history = ()
+
+            async def text(self) -> str:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        class _QueuedSession:
+            def __init__(self, outcomes: list[Any]) -> None:
+                self.outcomes = list(outcomes)
+                self.closed = False
+                self.calls = 0
+
+            def _next(self, _method: str, url: str, **_kwargs):
+                self.calls += 1
+                item = self.outcomes.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            def get(self, url: str, **kwargs):
+                return self._next("GET", url, **kwargs)
+
+            def post(self, url: str, **kwargs):
+                return self._next("POST", url, **kwargs)
+
+            async def close(self) -> None:
+                self.closed = True
+
+        client = self.cez_api.CezDistribuceApiClient(
+            "u@e.cz", "pw", retry_delays=(0.0, 0.0)
+        )
+        mepas_logins = 0
+
+        async def _fake_login_mepas() -> None:
+            nonlocal mepas_logins
+            mepas_logins += 1
+            client._mepas_access_token = "tok"
+            client._mepas_token_expires_at = None
+            client._mepas_generation += 1
+
+        client.login_mepas = _fake_login_mepas  # type: ignore[method-assign]
+        client._mepas_access_token = "tok"
+        client._api_token = "api-tok"
+
+        # _mepas_request: TimeoutError -> HTTP 503 -> HTTP 200
+        m_sess = _QueuedSession(
+            [
+                TimeoutError("timed out"),
+                _FakeResp(503, "busy", "https://prodng.cezdis-cloudapps.net/pnd/data/1"),
+                _FakeResp(
+                    200,
+                    json.dumps({"ok": True}),
+                    "https://prodng.cezdis-cloudapps.net/pnd/data/1",
+                ),
+            ]
+        )
+        client._mepas_session = m_sess  # type: ignore[assignment]
+        res = await client._mepas_request("POST", "pnd/data/1", json_body={})
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(m_sess.calls, 3)
+
+        # _mepas_request: HTTP 400 se neopakuje
+        m_sess_400 = _QueuedSession(
+            [_FakeResp(400, "bad req", "https://prodng.cezdis-cloudapps.net/pnd/data/1")]
+        )
+        client._mepas_session = m_sess_400  # type: ignore[assignment]
+        with self.assertRaises(self.cez_api.CezApiError) as ctx400:
+            await client._mepas_request("POST", "pnd/data/1", json_body={})
+        self.assertEqual(ctx400.exception.status_code, 400)
+        self.assertEqual(m_sess_400.calls, 1)
+
+        # _mepas_request: HTTP 403 obnoví token jednou a vyhodí CezMepasForbiddenError
+        m_sess_403 = _QueuedSession(
+            [
+                _FakeResp(403, "forbidden-1", "https://prodng.cezdis-cloudapps.net/pnd/data/1"),
+                _FakeResp(403, "forbidden-2", "https://prodng.cezdis-cloudapps.net/pnd/data/1"),
+            ]
+        )
+        client._mepas_session = m_sess_403  # type: ignore[assignment]
+        with self.assertRaises(self.cez_api.CezMepasForbiddenError) as ctx403:
+            await client._mepas_request("POST", "pnd/data/1", json_body={})
+        self.assertEqual(ctx403.exception.status_code, 403)
+        self.assertEqual(mepas_logins, 1)
+        self.assertEqual(m_sess_403.calls, 2)
+
+        # _request_with_retry: ClientError -> HTTP 503 -> HTTP 200
+        aiohttp_mod = sys.modules["aiohttp"]
+        a_sess = _QueuedSession(
+            [
+                aiohttp_mod.ClientError("reset"),
+                _FakeResp(503, "maintenance", "https://dip.cezdistribuce.cz/irj/portal/x"),
+                _FakeResp(
+                    200,
+                    json.dumps({"statusCode": 200, "data": {"x": 1}}),
+                    "https://dip.cezdistribuce.cz/irj/portal/x",
+                ),
+            ]
+        )
+        client._auth_session = a_sess  # type: ignore[assignment]
+        portal_res = await client._request_with_retry(True, "GET", "x")
+        self.assertEqual(portal_res, {"x": 1})
+        self.assertEqual(a_sess.calls, 3)
+
+        # _request_with_retry: HTTP 400 se neopakuje
+        a_sess_400 = _QueuedSession(
+            [_FakeResp(400, "bad", "https://dip.cezdistribuce.cz/irj/portal/x")]
+        )
+        client._auth_session = a_sess_400  # type: ignore[assignment]
+        with self.assertRaises(self.cez_api.CezApiError) as pctx400:
+            await client._request_with_retry(True, "GET", "x")
+        self.assertEqual(pctx400.exception.status_code, 400)
+        self.assertEqual(a_sess_400.calls, 1)
+
+        await client.async_close()
+
+    async def test_api_client_pnd_portal_sso_relogin_discovery_and_close(self) -> None:
+        """Samostatné PND CAS SSO přihlášení, re-login, discovery a zavření session."""
+        import json
+
+        class _FakeNode:
+            def __init__(self, attrs: dict[str, Any], children: list[Any] | None = None):
+                self._attrs = attrs
+                self._children = children or []
+
+            def get(self, key: str, default=None):
+                return self._attrs.get(key, default)
+
+            def find(self, tag: str, attrs: dict[str, Any] | None = None):
+                for child in self._children:
+                    if child.get("_tag") == tag and (
+                        not attrs or all(child.get(k) == v for k, v in attrs.items())
+                    ):
+                        return child
+                return None
+
+            def find_all(self, tag: str):
+                return [c for c in self._children if c.get("_tag") == tag]
+
+        class _FakeSoup:
+            def __init__(self, html: str, _parser: str = "html.parser"):
+                self._html = html
+
+            def find(self, tag: str, id: str | None = None, attrs: dict[str, Any] | None = None):
+                if "id=\"fm1\"" in self._html and tag == "form" and id in (None, "fm1"):
+                    return _FakeNode(
+                        {"_tag": "form", "id": "fm1", "action": "/cas/login?service=pnd"},
+                        [
+                            _FakeNode({"_tag": "input", "name": "execution", "value": "exec-1"}),
+                            _FakeNode({"_tag": "input", "name": "lt", "value": "lt-1"}),
+                            _FakeNode({"_tag": "input", "type": "password", "name": "password"}),
+                        ],
+                    )
+                if attrs and attrs.get("name") == "execution" and 'name="execution"' in self._html:
+                    return _FakeNode({"_tag": "input", "name": "execution", "value": "exec-1"})
+                if attrs and attrs.get("type") == "password" and 'type="password"' in self._html:
+                    return _FakeNode({"_tag": "input", "type": "password", "name": "password"})
+                return None
+
+        class _FakeResp:
+            def __init__(self, status: int, body: str, url: str, content_type: str):
+                self.status = status
+                self._body = body
+                self.url = url
+                self.headers = {"Content-Type": content_type}
+                self.history = ()
+
+            async def text(self) -> str:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        cas_html = (
+            '<form id="fm1" action="/cas/login?service=pnd">'
+            '<input name="execution" value="exec-1">'
+            '<input name="lt" value="lt-1">'
+            '<input type="password" name="password"></form>'
+        )
+        ean = "859182400123456789"
+        defn_json = json.dumps(
+            {
+                "deviceSets": [{"value": 11, "label": "Doma"}],
+                "electrometers": [
+                    {"value": "ELM-1", "label": f"{ean} - old"},
+                    {"value": "ELM-2", "label": f"{ean} - new"},
+                ],
+            }
+        )
+        dash_json = json.dumps(
+            [{"idDeviceSet": 42, "electrometerId": "ELM-2", "ean": ean}]
+        )
+        profile_json = json.dumps({"hasData": True, "columns": [], "values": []})
+
+        class _FakePortalSession:
+            def __init__(self) -> None:
+                self.closed = False
+                self.calls: list[tuple[str, str, dict[str, Any]]] = []
+                self.defn_count = 0
+                self.fail_login_bad_pw = False
+
+            def get(self, url: str, **kwargs):
+                self.calls.append(("GET", url, kwargs))
+                if url == self_ref.cez_const.PND_PORTAL_LOGIN_URL:
+                    return _FakeResp(
+                        200,
+                        cas_html,
+                        "https://mepas.cez.cz/cas/login?service=pnd",
+                        "text/html",
+                    )
+                if url == self_ref.cez_const.PND_PORTAL_DEFINITION_URL:
+                    self.defn_count += 1
+                    if self.defn_count == 1:
+                        return _FakeResp(
+                            200,
+                            "<html>expired session</html>",
+                            "https://pnd.cezdistribuce.cz/cezpnd2/external/dashboard/window/definition",
+                            "text/html",
+                        )
+                    return _FakeResp(200, defn_json, url, "application/json")
+                if url == self_ref.cez_const.PND_PORTAL_DASHBOARD_DATA_URL:
+                    return _FakeResp(200, dash_json, url, "application/json")
+                raise AssertionError(f"Unexpected GET {url}")
+
+            def post(self, url: str, **kwargs):
+                self.calls.append(("POST", url, kwargs))
+                if "mepas.cez.cz/cas/login" in url:
+                    if self.fail_login_bad_pw:
+                        return _FakeResp(
+                            200,
+                            "<html>Nesprávné přihlašovací údaje</html>",
+                            "https://mepas.cez.cz/cas/login?service=pnd",
+                            "text/html",
+                        )
+                    return _FakeResp(
+                        200,
+                        "<html>OK</html>",
+                        "https://pnd.cezdistribuce.cz/cezpnd2/external/dashboard/view",
+                        "text/html",
+                    )
+                if url == self_ref.cez_const.PND_PORTAL_DATA_URL:
+                    return _FakeResp(200, profile_json, url, "application/json")
+                raise AssertionError(f"Unexpected POST {url}")
+
+            async def close(self) -> None:
+                self.closed = True
+
+        self_ref = self
+        orig_bs = self.cez_api.BeautifulSoup
+        self.cez_api.BeautifulSoup = _FakeSoup  # type: ignore[assignment]
+        try:
+            client = self.cez_api.CezDistribuceApiClient(
+                "u@e.cz", "secret-pw", retry_delays=(0.0, 0.0)
+            )
+            fake_sess = _FakePortalSession()
+            client._pnd_portal_session = fake_sess  # type: ignore[assignment]
+
+            # Nejdřív ověření duplicitního EAN -> HTML re-login -> dashboard disambiguace
+            resolved = await client.discover_pnd_portal_ids(ean)
+            self.assertEqual(resolved, (42, "ELM-2"))
+            self.assertEqual(fake_sess.defn_count, 2)
+            login_posts = [c for c in fake_sess.calls if c[0] == "POST" and "cas/login" in c[1]]
+            self.assertEqual(len(login_posts), 2)
+            self.assertEqual(login_posts[0][2]["data"]["execution"], "exec-1")
+            self.assertEqual(login_posts[0][2]["data"]["lt"], "lt-1")
+            self.assertEqual(login_posts[0][2]["data"]["username"], "u@e.cz")
+            self.assertEqual(login_posts[0][2]["data"]["password"], "secret-pw")
+
+            # Profil odešle správné parametry (-1001, dd.mm.yyyy HH:MM)
+            dt1 = datetime(2026, 5, 1, 0, 0)
+            dt2 = datetime(2026, 5, 2, 0, 0)
+            prof = await client.get_pnd_portal_profile(42, "ELM-2", dt1, dt2)
+            self.assertTrue(prof.get("hasData"))
+            data_post = [c for c in fake_sess.calls if c[1] == self.cez_const.PND_PORTAL_DATA_URL][-1]
+            self.assertEqual(
+                data_post[2]["json"],
+                {
+                    "format": "table",
+                    "idAssembly": -1001,
+                    "idDeviceSet": 42,
+                    "intervalFrom": "01.05.2026 00:00",
+                    "intervalTo": "02.05.2026 00:00",
+                    "compareFrom": None,
+                    "opmId": None,
+                    "electrometerId": "ELM-2",
+                },
+            )
+
+            # Špatné heslo vyhodí CezInvalidCredentialsError
+            fake_sess.fail_login_bad_pw = True
+            with self.assertRaises(self.cez_api.CezInvalidCredentialsError):
+                await client.login_pnd_portal()
+
+            # async_close zavře i _pnd_portal_session
+            await client.async_close()
+            self.assertTrue(fake_sess.closed)
+            self.assertIsNone(client._pnd_portal_session)
+        finally:
+            self.cez_api.BeautifulSoup = orig_bs  # type: ignore[assignment]
+
+    async def test_coordinator_pnd_portal_fallback_consumption_and_diagnostics(self) -> None:
+        """Při MEPAS HTTP 403 se spotřeba stáhne přes PND portál, uloží ID a zaloguje zdroj."""
+        import json
+
+        diag_mod = importlib.import_module("custom_components.cez_distribuce.diagnostics")
+        self.dt_util._now_override = datetime(2026, 5, 3, 10, 0, tzinfo=PRAGUE)
+        ean = "859182400123456789"
+        recorder = _FakeRecorder()
+        hass = _FakeHass(recorder, currency="CZK")
+        hass.store_backing = {}
+
+        class _PortalFallbackClient(_FakeApiClient):
+            def __init__(self) -> None:
+                super().__init__(
+                    [],
+                    status_codes=["03"],
+                    signals={
+                        "signals": [
+                            {"signal": "a3b7dp01", "datum": "02.05.2026", "casy": "00:00-06:00"}
+                        ]
+                    },
+                )
+                self.discover_calls = 0
+                self.portal_calls: list[dict[str, Any]] = []
+
+            async def get_pnd_data(self, partner, ean, date_from, date_to, assembly_code):
+                self.pnd_calls += 1
+                self.requested_assembly_codes.append(assembly_code)
+                raise self.mepas_err
+
+            @property
+            def mepas_err(self):
+                return cez_api_ref.CezMepasForbiddenError("HTTP 403 Forbidden")
+
+            async def discover_pnd_portal_ids(self, _ean: str):
+                self.discover_calls += 1
+                return (77, "ELM-77")
+
+            async def get_pnd_portal_profile(
+                self, device_set_id, electrometer_id, date_from, date_to, *, production=False, assembly_id=None
+            ):
+                self.portal_calls.append(
+                    {
+                        "ds": device_set_id,
+                        "elm": electrometer_id,
+                        "production": production,
+                        "assembly_id": assembly_id,
+                    }
+                )
+                # 05:00..06:00 (NT) a 06:00..07:00 (VT) dne 02.05.2026, 2 kW => 2 kWh každá hodina
+                return {
+                    "hasData": True,
+                    "columns": [
+                        {"id": "1000", "name": "Čas"},
+                        {"id": "2001", "name": "+A [kW]"},
+                    ],
+                    "values": [
+                        {"1000": {"v": "02.05.2026 05:15"}, "2001": {"v": "2,000", "s": 32}},
+                        {"1000": {"v": "02.05.2026 05:30"}, "2001": {"v": "2,000", "s": 32}},
+                        {"1000": {"v": "02.05.2026 05:45"}, "2001": {"v": "2,000", "s": 32}},
+                        {"1000": {"v": "02.05.2026 06:00"}, "2001": {"v": "2,000", "s": 32}},
+                        {"1000": {"v": "02.05.2026 06:15"}, "2001": {"v": "2,000", "s": 32}},
+                        {"1000": {"v": "02.05.2026 06:30"}, "2001": {"v": "2,000", "s": 32}},
+                        {"1000": {"v": "02.05.2026 06:45"}, "2001": {"v": "2,000", "s": 32}},
+                        {"1000": {"v": "02.05.2026 07:00"}, "2001": {"v": "2,000", "s": 32}},
+                    ],
+                }
+
+        cez_api_ref = self.cez_api
+        client = _PortalFallbackClient()
+        coord = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            client,
+            ean=ean,
+            uid="u-fb",
+            partner="p-fb",
+            anlage="a-fb",
+            hdo_signal="a3b7dp01",
+            price_vt=5.0,
+            price_nt=2.5,
+        )
+        await coord.async_refresh()
+
+        # MEPAS selhal na 1. okně s 403 a nezkoušel "05" (není v codes_found)
+        self.assertEqual(client.requested_assembly_codes, ["03"])
+        self.assertEqual(client.discover_calls, 1)
+        self.assertEqual(coord.pnd_data_source, "pnd_portal")
+        self.assertEqual(
+            hass.store_backing[f"{self.cez_const.DOMAIN}.pnd_state.{ean}"]["pnd_device_set_id"],
+            77,
+        )
+        self.assertEqual(
+            hass.store_backing[f"{self.cez_const.DOMAIN}.pnd_state.{ean}"]["pnd_electrometer_id"],
+            "ELM-77",
+        )
+
+        # Kontrola 15min VT/NT statistik a nákladů
+        h_nt = datetime(2026, 5, 2, 3, 0, tzinfo=timezone.utc)  # 05:00 CEST
+        h_vt = datetime(2026, 5, 2, 4, 0, tzinfo=timezone.utc)  # 06:00 CEST
+        self.assertAlmostEqual(
+            recorder.stats[coord.statistic_id_for(self.cez_const.STATISTIC_CONSUMPTION_NT)][h_nt]["state"],
+            2.0,
+        )
+        self.assertAlmostEqual(
+            recorder.stats[coord.statistic_id_for(self.cez_const.STATISTIC_CONSUMPTION_VT)][h_vt]["state"],
+            2.0,
+        )
+        self.assertAlmostEqual(
+            recorder.stats[coord.statistic_id_for(self.cez_const.STATISTIC_COST_NT)][h_nt]["state"],
+            5.0,
+        )
+        self.assertAlmostEqual(
+            recorder.stats[coord.statistic_id_for(self.cez_const.STATISTIC_COST_VT)][h_vt]["state"],
+            10.0,
+        )
+        self.assertAlmostEqual(
+            recorder.stats[coord.statistic_id_for(self.cez_const.STATISTIC_COST_TOTAL)][h_vt]["sum"],
+            15.0,
+        )
+
+        # Senzor čerstvosti vystaví pnd_zdroj_dat a diagnostics zamaskuje ID
+        entry = _FakeEntry(
+            entry_id="entry-fb",
+            title="Doma",
+            data={
+                self.cez_const.CONF_EAN: ean,
+                self.cez_const.CONF_PND_DEVICE_SET_ID: 77,
+                self.cez_const.CONF_PND_ELECTROMETER_ID: "ELM-77",
+            },
+        )
+        hass.data[self.cez_const.DOMAIN] = {entry.entry_id: coord}
+        freshness = self.cez_sensor.CezConsumptionFreshnessSensor(coord, entry, ean)
+        self.assertEqual(freshness.extra_state_attributes["pnd_zdroj_dat"], "pnd_portal")
+
+        diag = await diag_mod.async_get_config_entry_diagnostics(hass, entry)
+        dumped = json.dumps(diag, ensure_ascii=False)
+        self.assertNotIn("ELM-77", dumped)
+        self.assertEqual(diag["entry"]["data"][self.cez_const.CONF_PND_DEVICE_SET_ID], "**REDACTED**")
+        self.assertEqual(diag["coordinator"]["pnd_data_source"], "pnd_portal")
+        self.assertTrue(diag["coordinator"]["pnd_portal_ids_cached"])
+
+    async def test_coordinator_pnd_portal_fallback_production_alt_assembly(self) -> None:
+        """U FVE výroby zkusí PND fallback po selhání -1002 záložní assembly -1003 a zapamatuje ji."""
+        self.dt_util._now_override = datetime(2026, 5, 3, 10, 0, tzinfo=PRAGUE)
+        ean = "859182400100000099"
+        recorder = _FakeRecorder()
+        hass = _FakeHass(recorder, currency="CZK")
+
+        cez_api_ref = self.cez_api
+
+        class _ProdFallbackClient(_FakeApiClient):
+            def __init__(self) -> None:
+                super().__init__([], status_codes=["06"])
+                self.assemblies_called: list[int | None] = []
+
+            async def get_pnd_data(self, partner, ean, date_from, date_to, assembly_code):
+                raise cez_api_ref.CezMepasForbiddenError("HTTP 403")
+
+            async def discover_pnd_portal_ids(self, _ean: str):
+                return (55, "ELM-PROD")
+
+            async def get_pnd_portal_profile(
+                self, device_set_id, electrometer_id, date_from, date_to, *, production=False, assembly_id=None
+            ):
+                self.assemblies_called.append(assembly_id)
+                if assembly_id == -1002:
+                    raise cez_api_ref.CezApiError("unsupported assembly", status_code=400)
+                return {
+                    "hasData": True,
+                    "columns": [
+                        {"id": "1000", "name": "Čas"},
+                        {"id": "2002", "name": "-A [kW]"},
+                    ],
+                    "values": [
+                        {"1000": {"v": "02.05.2026 10:15"}, "2002": {"v": "4,000", "s": 32}},
+                        {"1000": {"v": "02.05.2026 10:30"}, "2002": {"v": "4,000", "s": 32}},
+                        {"1000": {"v": "02.05.2026 10:45"}, "2002": {"v": "4,000", "s": 32}},
+                        {"1000": {"v": "02.05.2026 11:00"}, "2002": {"v": "4,000", "s": 32}},
+                    ],
+                }
+
+        client = _ProdFallbackClient()
+        coord = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            client,
+            ean=ean,
+            uid="u-p",
+            partner="p-p",
+            anlage="a-p",
+            om_type="V",
+        )
+        await coord._async_update_pnd_statistics(
+            force_fetch_start=datetime(2026, 5, 2, 0, 0, tzinfo=timezone.utc),
+            force_fetch_end=datetime(2026, 5, 2, 22, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(coord.pnd_data_source, "pnd_portal")
+        self.assertEqual(coord._pnd_portal_production_assembly, -1003)
+        self.assertEqual(client.assemblies_called, [-1002, -1003])
+        h_prod = datetime(2026, 5, 2, 8, 0, tzinfo=timezone.utc)  # 10:00 CEST
+        self.assertAlmostEqual(
+            recorder.stats[coord.statistic_id_for(self.cez_const.STATISTIC_PRODUCTION)][h_prod]["state"],
+            4.0,
+        )
+
+        # Další běh už jde rovnou na -1003
+        client.assemblies_called.clear()
+        await coord._async_update_pnd_statistics(
+            force_fetch_start=datetime(2026, 5, 2, 0, 0, tzinfo=timezone.utc),
+            force_fetch_end=datetime(2026, 5, 2, 22, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(client.assemblies_called, [-1003])
+
+    async def test_recalculate_statistics_bounded_end_date_preserves_future(self) -> None:
+        """recalculate_statistics(start_date, end_date, recalculate_costs_only=False) respektuje end_date."""
+        from datetime import date
+
+        self.dt_util._now_override = datetime(2026, 5, 5, 10, 0, tzinfo=PRAGUE)
+        ean = "859182400100000055"
+        recorder = _FakeRecorder()
+        hass = _FakeHass(recorder, currency="CZK")
+
+        # 3 kompletní lokální dny: 01.05., 02.05., 03.05. 2026 (72 hodin po 1.0 kWh)
+        start_all = datetime(2026, 4, 30, 22, 0, tzinfo=timezone.utc)
+        cons_id = f"{self.cez_const.DOMAIN}:{ean}_consumption"
+        vt_id = f"{self.cez_const.DOMAIN}:{ean}_consumption_vt"
+        nt_id = f"{self.cez_const.DOMAIN}:{ean}_consumption_nt"
+        cvt_id = f"{self.cez_const.DOMAIN}:{ean}_cost_vt"
+        cnt_id = f"{self.cez_const.DOMAIN}:{ean}_cost_nt"
+        ctot_id = f"{self.cez_const.DOMAIN}:{ean}_cost_total"
+        for idx in range(72):
+            ts = start_all + timedelta(hours=idx)
+            s = float(idx + 1)
+            recorder.add_external_statistics({"statistic_id": cons_id}, [{"start": ts, "state": 1.0, "sum": s}])
+            recorder.add_external_statistics({"statistic_id": vt_id}, [{"start": ts, "state": 1.0, "sum": s}])
+            recorder.add_external_statistics({"statistic_id": nt_id}, [{"start": ts, "state": 0.0, "sum": 0.0}])
+            recorder.add_external_statistics({"statistic_id": cvt_id}, [{"start": ts, "state": 4.0, "sum": s * 4.0}])
+            recorder.add_external_statistics({"statistic_id": cnt_id}, [{"start": ts, "state": 0.0, "sum": 0.0}])
+            recorder.add_external_statistics({"statistic_id": ctot_id}, [{"start": ts, "state": 4.0, "sum": s * 4.0}])
+
+        day2_start_utc = datetime(2026, 5, 1, 22, 0, tzinfo=timezone.utc)
+        # Přesně 2.0 kWh/h (celkem 48 kWh za 24 h): 2.0 kW * 0.25 h = 0.5 kWh * 4 = 2.0 kWh/h
+        day2_15min = [
+            {
+                "time": (day2_start_utc + timedelta(minutes=15 * (i + 1))).strftime(
+                    "%Y-%m-%dT%H:%M:%S.000Z"
+                ),
+                "value": 2.0,
+            }
+            for i in range(96)
+        ]
+
+        class _BoundedClient(_FakeApiClient):
+            def __init__(self) -> None:
+                super().__init__(day2_15min, signals={"signals": []})
+                self.ranges: list[tuple[str, str]] = []
+
+            async def get_pnd_data(self, partner, ean, date_from, date_to, assembly_code):
+                self.ranges.append((date_from, date_to))
+                return [{"unit": "kW", "values": self._pnd_values}]
+
+        client = _BoundedClient()
+        coord = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            client,
+            ean=ean,
+            uid="u-b",
+            partner="p-b",
+            anlage="a-b",
+            price_vt=4.0,
+            price_nt=2.0,
+        )
+        coord.data = {self.cez_const.DATA_SIGNALS: {"signals": []}, self.cez_const.DATA_READINGS: []}
+        coord.last_pnd_timestamp = start_all + timedelta(hours=72)
+        orig_last_fetch = datetime(2026, 5, 5, 6, 0, tzinfo=timezone.utc)
+        coord._last_pnd_fetch = orig_last_fetch
+
+        summary = await coord.async_recalculate_statistics(
+            start_date=date(2026, 5, 2),
+            end_date=date(2026, 5, 2),
+            recalculate_costs_only=False,
+        )
+
+        # MEPAS dotaz dostal ohraničené datum do konce 02.05. CEST (= 2026-05-02T22:00:00.000Z)
+        self.assertEqual(
+            client.ranges,
+            [("2026-05-01T22:00:00.000Z", "2026-05-02T22:00:00.000Z")],
+        )
+        # Hodiny dne 03.05. zůstaly na state=1.0, kumulativní sum se posunula o +24.0 (72 -> 96)
+        last_ts = start_all + timedelta(hours=71)
+        self.assertAlmostEqual(recorder.stats[cons_id][last_ts]["state"], 1.0)
+        self.assertAlmostEqual(recorder.stats[cons_id][last_ts]["sum"], 96.0)
+        # Den 02.05. má 2.0 kWh/h
+        self.assertAlmostEqual(recorder.stats[cons_id][day2_start_utc]["state"], 2.0)
+        # last_pnd_timestamp ani _last_pnd_fetch nebyly posunuty zpět/přepsány
+        self.assertEqual(coord.last_pnd_timestamp, start_all + timedelta(hours=72))
+        self.assertEqual(coord._last_pnd_fetch, orig_last_fetch)
+        # Souhrn obsahuje úplné součty
+        self.assertEqual(summary["status"], "completed")
+        self.assertEqual(summary["hours"], 24)
+        self.assertAlmostEqual(summary["total_kwh"], 48.0, places=3)
+        self.assertAlmostEqual(summary["vt_kwh"], 48.0, places=3)
+        self.assertAlmostEqual(summary["nt_kwh"], 0.0, places=3)
+        self.assertAlmostEqual(summary["cost_vt"], 192.0, places=2)
+        self.assertAlmostEqual(summary["cost_nt"], 0.0, places=2)
+        self.assertAlmostEqual(summary["cost_total"], 192.0, places=2)
+
 if __name__ == "__main__":
     unittest.main()

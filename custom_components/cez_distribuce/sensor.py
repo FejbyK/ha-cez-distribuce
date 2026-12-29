@@ -1270,6 +1270,8 @@ class CezConsumptionFreshnessSensor(CoordinatorEntity[CezDistribuceCoordinator],
         attrs: dict[str, Any] = {
             "statistiky": self.coordinator.statistic_ids,
         }
+        if self.coordinator.pnd_data_source:
+            attrs["pnd_zdroj_dat"] = self.coordinator.pnd_data_source
         info = self.coordinator.pnd_status_info
         if not info:
             return attrs

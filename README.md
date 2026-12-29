@@ -164,7 +164,8 @@ data:
 <summary>Řešení problémů, intervaly a diagnostika</summary>
 
 - **Diagnostika**: v **Nastavení → Zařízení a služby → ČEZ Distribuce → ⋮ → Stáhnout diagnostiku** lze jedním kliknutím vyexportovat anonymizovaný JSON s konfigurací, stavem koordinátoru, HDO historií a `pnd/status`.
-- **Intervaly**: portál (HDO, odečty, odstávky) každou hodinu; MEPAS po doručení včerejška každé 4 hodiny + denní kontrola děr za 62 dní.
+- **Intervaly a odolnost**: portál (HDO, odečty, odstávky) každou hodinu; MEPAS po doručení včerejška každé 4 hodiny + denní kontrola děr za 62 dní. Dočasné síťové chyby, timeouty a HTTP 429/502–504 se automaticky opakují s krátkým backoffem.
+- **Záložní zdroj PND portál**: pokud MEPAS API vrátí HTTP 403 *(např. u účtů v EDC / skupině sdílení elektřiny)*, integrace automaticky použije samostatné CAS SSO přihlášení k webovému portálu [pnd.cezdistribuce.cz](https://pnd.cezdistribuce.cz/) a stáhne 15min profil v 30denních blocích *(včetně správného zpracování změny letního/zimního času; zdroj dat je vidět v atributu `pnd_zdroj_dat` diagnostické entity)*.
 - **Historie HDO**: integrace ukládá denní plány až 400 dní zpět a počítá přesný poměr minut NT/VT v každé čtvrthodině (včetně DST).
 
 | Problém | Řešení |
@@ -197,5 +198,5 @@ python3 -m unittest discover -s tests -v
 ## Licence a poděkování
 
 - Neoficiální integrace využívající portál [ČEZ Distribuce](https://dip.cezdistribuce.cz) a API aplikace [Proud](https://www.cezdistribuce.cz/proud).
-- Vychází z [MattXcz/CEZ](https://github.com/MattXcz/CEZ), rozpad VT/NT a náklady inspirovány [igracek/HACS_CEZD_PND](https://github.com/igracek/HACS_CEZD_PND), za analýzu aplikace Proud díky Romanu Vohradníkovi.
+- Vychází z [MattXcz/CEZ](https://github.com/MattXcz/CEZ), rozpad VT/NT a náklady inspirovány [igracek/HACS_CEZD_PND](https://github.com/igracek/HACS_CEZD_PND)
 - Šířeno pod licencí [GNU GPL-3.0](LICENSE) (původní MIT oznámení viz [NOTICE](NOTICE)).

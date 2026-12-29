@@ -27,6 +27,8 @@ from .const import (
     CONF_EAN,
     CONF_PARTNER,
     CONF_PASSWORD,
+    CONF_PND_DEVICE_SET_ID,
+    CONF_PND_ELECTROMETER_ID,
     CONF_PORTAL_PARTNER,
     CONF_USERNAME,
     DOMAIN,
@@ -40,9 +42,13 @@ TO_REDACT: set[str] = {
     "uid",
     CONF_PARTNER,
     CONF_ANLAGE,
+    CONF_PND_DEVICE_SET_ID,
+    CONF_PND_ELECTROMETER_ID,
     CONF_PORTAL_PARTNER,
     "partner",
     "pnd_status_partner",
+    "electrometerId",
+    "idDeviceSet",
     "access_token",
     "refresh_token",
     "token",
@@ -130,6 +136,11 @@ async def async_get_config_entry_diagnostics(
             "currency_mismatch": coordinator.currency_mismatch,
             "price_schedule_periods": len(coordinator.price_schedule),
             "statistic_ids": masked_stat_ids,
+            "pnd_data_source": getattr(coordinator, "pnd_data_source", None),
+            "pnd_portal_ids_cached": bool(
+                getattr(coordinator, "_pnd_device_set_id", None) is not None
+                and getattr(coordinator, "_pnd_electrometer_id", None) is not None
+            ),
             "pnd_status_info": pnd_status,
             "hdo_history": {
                 "days_stored": len(hdo_days),

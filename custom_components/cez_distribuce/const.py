@@ -63,6 +63,8 @@ OM_TYPES_PRODUCTION = {"V", "M", "B"}
 # dohledávat při každém startu.
 CONF_PARTNER = "partner"
 CONF_ANLAGE = "anlage"
+CONF_PND_DEVICE_SET_ID = "pnd_device_set_id"
+CONF_PND_ELECTROMETER_ID = "pnd_electrometer_id"
 
 # Prostředí portálu (Domácnost/Podnikatel...) a partner, pod kterým je
 # odběrné místo vidět - jen u účtů, které po přihlášení musí prostředí
@@ -294,3 +296,18 @@ PND_GAP_ZERO_RUN_HOURS = 3
 # dnešní lokální půlnoci (ČEZ běžně publikuje celý včerejší den najednou
 # v noci). Dokud včerejšek chybí, dotazuje se každou hodinu.
 PND_FRESH_POLL_INTERVAL_HOURS = 4
+
+# --- Webový Portál naměřených dat (PND) - fallback při MEPAS HTTP 403 -----
+# Část účtů s průběhovým měřením (typicky v EDC / skupině sdílení) dostává
+# z AWS Gateway/MEPAS chybu HTTP 403 FORBIDDEN, přestože na pnd.cezdistribuce.cz
+# své 15min profily normálně vidí. Fallback používá samostatnou CAS SSO session.
+PND_PORTAL_BASE_URL = "https://pnd.cezdistribuce.cz/cezpnd2"
+PND_PORTAL_LOGIN_URL = f"{PND_PORTAL_BASE_URL}/external/dashboard/view"
+PND_PORTAL_DEFINITION_URL = f"{PND_PORTAL_BASE_URL}/external/dashboard/window/definition"
+PND_PORTAL_DASHBOARD_DATA_URL = f"{PND_PORTAL_BASE_URL}/external/dashboard/view/data"
+PND_PORTAL_DATA_URL = f"{PND_PORTAL_BASE_URL}/external/data"
+PND_PORTAL_ASSEMBLY_CONSUMPTION = -1001  # 15min profil spotřeby (+A), kW
+PND_PORTAL_ASSEMBLY_PRODUCTION = -1002  # 15min profil dodávky (-A), kW
+PND_PORTAL_ASSEMBLY_PRODUCTION_ALT = -1003  # záložní kandidát pro dodávku (-A)
+PND_PORTAL_MAX_INTERVAL_DAYS = 30
+PND_PORTAL_STATUS_MISSING = 64

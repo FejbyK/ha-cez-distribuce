@@ -10,7 +10,334 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+import math
+import re
 from typing import Any
+
+PND_PORTAL_STATUS_MISSING = 64
+_EAN_18_RE = re.compile(r"(?<!\d)\d{18}(?!\d)")
+
+
+def parse_pnd_portal_number(value: Any) -> float | None:
+    """Naparsuje české desetinné číslo z PND portálu (např. '6 419,457')."""
+    if value is None:
+        return None
+    raw = (
+        str(value)
+        .replace("\u00a0", "")
+        .replace("\u202f", "")
+        .replace(" ", "")
+        .replace(",", ".")
+    )
+    if not raw:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def parse_pnd_portal_naive(value: str) -> datetime:
+    """Naparsuje PND čas 'dd.mm.yyyy HH:MM' (včetně '24:00') jako naivní datetime."""
+    day_part, time_part = str(value).strip().split(" ")
+    day = datetime.strptime(day_part, "%d.%m.%Y")
+    hour_str, minute_str = time_part.split(":", 1)
+    hour, minute = int(hour_str), int(minute_str)
+    if not (0 <= hour <= 24 and 0 <= minute < 60):
+        raise ValueError(f"Neplatný čas PND intervalu: {value!r}")
+    if hour == 24 and minute != 0:
+        raise ValueError(f"Neplatný čas PND intervalu: {value!r}")
+    return day + timedelta(hours=hour, minutes=minute)
+
+
+def parse_pnd_portal_timestamp(
+    value: str,
+    local_tz: Any,
+    fold: int = 0,
+) -> datetime:
+    """Naparsuje PND 'dd.mm.yyyy HH:MM' (včetně '24:00') jako UTC konec intervalu.
+
+    fold=0 je první výskyt (letní čas), fold=1 druhý výskyt (zimní čas) při
+    podzimním přechodu DST.
+    """
+    naive = parse_pnd_portal_naive(value)
+    if hasattr(local_tz, "localize"):
+        local = local_tz.localize(naive, is_dst=(fold == 0))
+    else:
+        local = naive.replace(tzinfo=local_tz, fold=fold)
+    return local.astimezone(timezone.utc)
+
+
+def parse_pnd_portal_timestamp_after(
+    value: str,
+    local_tz: Any,
+    previous_utc: datetime | None,
+) -> datetime:
+    """Vybere správný UTC výskyt lokálního času (řeší podzimní přechod DST).
+
+    Kandidáty fold=0/1 porovná s předchozím UTC časem v tabulce PND, takže
+    opakovaná podzimní hodina (02:00..02:45) dostane odlišná rostoucí UTC razítka.
+    """
+    candidates: list[datetime] = []
+    for fold in (0, 1):
+        try:
+            candidates.append(parse_pnd_portal_timestamp(value, local_tz, fold=fold))
+        except (KeyError, ValueError, TypeError):
+            continue
+    if not candidates:
+        raise ValueError(f"Nelze naparsovat PND čas: {value!r}")
+
+    unique = list(dict.fromkeys(candidates))
+    if previous_utc is None or len(unique) == 1:
+        return unique[0]
+
+    later = [candidate for candidate in unique if candidate >= previous_utc]
+    if later:
+        return min(later, key=lambda candidate: (candidate - previous_utc, candidate))
+    return max(unique)
+
+
+def portal_profile_to_mepas_entries(
+    response: dict[str, Any],
+    local_tz: Any,
+    *,
+    production: bool = False,
+) -> list[dict[str, Any]]:
+    """Převede JSON tabulku z webového PND portálu na tvar odpovědi MEPAS pnd/data.
+
+    'time' vrací jako ISO 8601 UTC KONEC intervalu. Chybějící intervaly
+    (status 64 nebo prázdná hodnota) přeskočí, ale posune `previous_utc`,
+    aby zůstalo zachované párování podzimního přechodu DST.
+    """
+    if not isinstance(response, dict) or not response.get("hasData"):
+        return []
+
+    prefix = "-A" if production else "+A"
+    value_column: str | None = None
+    for column in response.get("columns") or []:
+        if not isinstance(column, dict):
+            continue
+        if str(column.get("name", "")).strip().startswith(prefix):
+            col_id = column.get("id")
+            if col_id is not None:
+                value_column = str(col_id)
+                break
+    if value_column is None:
+        return []
+
+    entries: list[dict[str, Any]] = []
+    previous_utc: datetime | None = None
+    for row in response.get("values") or []:
+        if not isinstance(row, dict):
+            continue
+        timestamp_cell = row.get("1000") or {}
+        if not isinstance(timestamp_cell, dict):
+            continue
+        raw_timestamp = timestamp_cell.get("v")
+        if not isinstance(raw_timestamp, str):
+            continue
+        try:
+            end_time = parse_pnd_portal_timestamp_after(
+                raw_timestamp,
+                local_tz,
+                previous_utc,
+            )
+        except (KeyError, ValueError, TypeError):
+            continue
+        previous_utc = end_time
+
+        cell = row.get(value_column) or {}
+        if not isinstance(cell, dict):
+            continue
+        if cell.get("s") == PND_PORTAL_STATUS_MISSING:
+            continue
+        value = parse_pnd_portal_number(cell.get("v"))
+        if value is None:
+            continue
+        entries.append(
+            {
+                "time": end_time.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                "value": value,
+            }
+        )
+
+    entries.sort(key=lambda entry: entry["time"])
+    return entries
+
+
+def _clean_scalar_id(value: Any) -> str | int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    return text or None
+
+
+def _normalize_dashboard_records(
+    dashboard_data: Any,
+) -> tuple[list[dict[str, Any]], list[str | int]]:
+    """Extrahuje záznamy (electrometerId, idDeviceSet, ean) z dashboard odpovědi PND."""
+    records: list[dict[str, Any]] = []
+    device_sets: list[str | int] = []
+    seen_sets: set[str] = set()
+
+    def _add_device_set(raw: Any) -> str | int | None:
+        cleaned = _clean_scalar_id(raw)
+        if cleaned is not None:
+            key = str(cleaned)
+            if key not in seen_sets:
+                seen_sets.add(key)
+                device_sets.append(cleaned)
+        return cleaned
+
+    def _extract_item(item: Any, fallback_device_set: str | int | None = None) -> None:
+        if not isinstance(item, dict):
+            return
+        ds = _add_device_set(item.get("idDeviceSet"))
+        if ds is None:
+            ds = fallback_device_set
+        elm = _clean_scalar_id(item.get("electrometerId"))
+        if elm is None:
+            elm = _clean_scalar_id(item.get("elm"))
+        raw_ean = item.get("ean")
+        ean = "" if isinstance(raw_ean, bool) or raw_ean is None else str(raw_ean).strip()
+        if elm is not None:
+            records.append(
+                {
+                    "electrometerId": str(elm),
+                    "idDeviceSet": ds,
+                    "ean": ean,
+                }
+            )
+
+    if isinstance(dashboard_data, list):
+        for item in dashboard_data:
+            _extract_item(item)
+    elif isinstance(dashboard_data, dict):
+        top_ds = _add_device_set(dashboard_data.get("idDeviceSet"))
+        meters = dashboard_data.get("electrometers")
+        if isinstance(meters, list):
+            for item in meters:
+                _extract_item(item, fallback_device_set=top_ds)
+        else:
+            _extract_item(dashboard_data, fallback_device_set=top_ds)
+
+    return records, device_sets
+
+
+def resolve_pnd_portal_identifiers(
+    ean: str,
+    definition: Any,
+    dashboard_data: Any = None,
+) -> tuple[str | int, str] | None:
+    """Jednoznačně dohledá (idDeviceSet, electrometerId) pro zadaný EAN.
+
+    Pokud nelze přiřazení k EAN spolehlivě určit (např. více elektroměrů
+    po výměně bez jednoznačného mapování v dashboardu), vrací None.
+    """
+    clean_ean = str(ean or "").strip()
+    if not clean_ean:
+        return None
+
+    device_sets = (
+        [item for item in (definition.get("deviceSets") or []) if isinstance(item, dict)]
+        if isinstance(definition, dict)
+        else []
+    )
+    electrometers = (
+        [item for item in (definition.get("electrometers") or []) if isinstance(item, dict)]
+        if isinstance(definition, dict)
+        else []
+    )
+    dash_records, dash_device_sets = _normalize_dashboard_records(dashboard_data)
+
+    # 1. Dohledání electrometerId
+    electrometer_id: str | None = None
+    def_matches: list[str] = []
+    seen_def_elms: set[str] = set()
+    for meter in electrometers:
+        val = _clean_scalar_id(meter.get("value"))
+        if val is None:
+            continue
+        label = str(meter.get("label") or "")
+        meter_ean = str(meter.get("ean") or "").strip()
+        if clean_ean in label or (meter_ean and meter_ean == clean_ean):
+            val_str = str(val)
+            if val_str not in seen_def_elms:
+                seen_def_elms.add(val_str)
+                def_matches.append(val_str)
+
+    dash_ean_elms = list(
+        dict.fromkeys(
+            rec["electrometerId"] for rec in dash_records if rec["ean"] == clean_ean
+        )
+    )
+
+    if len(def_matches) == 1:
+        electrometer_id = def_matches[0]
+    elif len(def_matches) > 1:
+        narrowed = [elm for elm in def_matches if elm in dash_ean_elms]
+        if len(narrowed) == 1:
+            electrometer_id = narrowed[0]
+        else:
+            return None
+    elif len(dash_ean_elms) == 1:
+        electrometer_id = dash_ean_elms[0]
+    elif len(electrometers) == 1:
+        val = _clean_scalar_id(electrometers[0].get("value"))
+        if val is not None:
+            found_eans = _EAN_18_RE.findall(str(electrometers[0].get("label") or ""))
+            if not found_eans or clean_ean in found_eans:
+                electrometer_id = str(val)
+    elif len(dash_records) == 1:
+        only_rec = dash_records[0]
+        if not only_rec["ean"] or only_rec["ean"] == clean_ean:
+            electrometer_id = only_rec["electrometerId"]
+
+    if not electrometer_id:
+        return None
+
+    # 2. Dohledání idDeviceSet
+    device_set_id: str | int | None = None
+    matched_dash_sets: list[str | int] = []
+    seen_matched_sets: set[str] = set()
+    for rec in dash_records:
+        ds = rec["idDeviceSet"]
+        if ds is None:
+            continue
+        if rec["electrometerId"] == electrometer_id or rec["ean"] == clean_ean:
+            key = str(ds)
+            if key not in seen_matched_sets:
+                seen_matched_sets.add(key)
+                matched_dash_sets.append(ds)
+
+    if len(matched_dash_sets) == 1:
+        device_set_id = matched_dash_sets[0]
+    elif len(matched_dash_sets) > 1:
+        return None
+    elif len(device_sets) == 1:
+        device_set_id = _clean_scalar_id(device_sets[0].get("value"))
+    else:
+        labeled_sets: list[str | int] = []
+        seen_labeled: set[str] = set()
+        for ds_item in device_sets:
+            val = _clean_scalar_id(ds_item.get("value"))
+            if val is not None and clean_ean in str(ds_item.get("label") or ""):
+                key = str(val)
+                if key not in seen_labeled:
+                    seen_labeled.add(key)
+                    labeled_sets.append(val)
+        if len(labeled_sets) == 1:
+            device_set_id = labeled_sets[0]
+        elif len(dash_device_sets) == 1:
+            device_set_id = dash_device_sets[0]
+
+    if device_set_id is None:
+        return None
+
+    return device_set_id, electrometer_id.strip()
 
 
 def infer_interval_minutes(
@@ -201,6 +528,8 @@ def process_pnd_points(
     interval_minutes: int,
     fetch_start: datetime,
     now: datetime,
+    *,
+    trim_trailing_zeros: bool = True,
 ) -> tuple[list[tuple[datetime, float]], dict[datetime, float], int]:
     """Zpracuje syrovou odpověď pnd/data na body úplných hodin i hodinové součty.
 
@@ -209,7 +538,10 @@ def process_pnd_points(
     před agregací do hodinových statistik HA.
     """
     points = parse_pnd_entries(raw_points, unit, interval_minutes, fetch_start)
-    points, trimmed = trim_trailing_zero_run(points)
+    if trim_trailing_zeros:
+        points, trimmed = trim_trailing_zero_run(points)
+    else:
+        trimmed = 0
     complete_points, hourly_buckets = filter_complete_points(
         points, interval_minutes, now
     )
@@ -371,6 +703,7 @@ async def fetch_pnd_chunked(
     assembly_code: str,
     max_interval_days: int,
     on_chunk_error: Any = None,
+    stop_on_forbidden: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Stáhne /pnd/data v částech <= max_interval_days (tvrdý limit API -
     ověřeno: 366 dní projde, 367 ne).
@@ -380,6 +713,8 @@ async def fetch_pnd_chunked(
     assembly_code). Části se selháním (typicky moc stará data, ze kdy
     elektroměr ještě neexistoval) se přeskočí, volitelně přes
     on_chunk_error(chunk_start, chunk_end, chyba) zalogují/vypíšou.
+    Při `stop_on_forbidden=True` se okamžitě ukončí při prvním HTTP 403,
+    aby se zbytečně nevolala všechna zbývající okna backfillu.
     Vrací (hodnoty, jednotka)."""
     results: list[dict[str, Any]] = []
     unit: str | None = None
@@ -399,6 +734,12 @@ async def fetch_pnd_chunked(
         except Exception as err:  # noqa: BLE001 - typ chyby je na volajícím
             if on_chunk_error:
                 on_chunk_error(chunk_start, chunk_end, err)
+            if (
+                stop_on_forbidden
+                and not results
+                and getattr(err, "status_code", None) == 403
+            ):
+                break
             chunk_start = chunk_end
             continue
 

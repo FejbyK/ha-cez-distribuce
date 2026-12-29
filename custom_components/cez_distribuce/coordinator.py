@@ -36,6 +36,7 @@ from .api import (
     CezAuthError,
     CezDistribuceApiClient,
     CezInvalidCredentialsError,
+    CezMepasForbiddenError,
     CezSupplyPointUidRejectedError,
 )
 from .const import (
@@ -63,6 +64,10 @@ from .const import (
     PND_GAP_SCAN_DAYS,
     PND_GAP_ZERO_RUN_HOURS,
     PND_INTERVAL_MINUTES_BY_ASSEMBLY,
+    PND_PORTAL_ASSEMBLY_CONSUMPTION,
+    PND_PORTAL_ASSEMBLY_PRODUCTION,
+    PND_PORTAL_ASSEMBLY_PRODUCTION_ALT,
+    PND_PORTAL_MAX_INTERVAL_DAYS,
     PND_TRAILING_SAFETY_DAYS,
     STATISTIC_CONSUMPTION,
     STATISTIC_CONSUMPTION_NT,
@@ -100,6 +105,7 @@ from .pnd_processing import (
     fetch_pnd_chunked,
     find_statistic_gaps,
     infer_interval_minutes,
+    portal_profile_to_mepas_entries,
     process_pnd_points,
     reading_baseline,
     reading_registers,
@@ -245,6 +251,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         enable_outages: bool = DEFAULT_ENABLE_OUTAGES,
         enable_pnd: bool = DEFAULT_ENABLE_PND,
         enable_costs: bool | None = None,
+        pnd_device_set_id: str | int | None = None,
+        pnd_electrometer_id: str | int | None = None,
     ) -> None:
         self._client = client
         self._hdo_signal = hdo_signal or ""
@@ -296,6 +304,10 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # řady (issue #24) - viz pnd_assembly_code_for()/const.py.
         self._assembly_code = pnd_assembly_code_for(self._om_type)
         self._assembly_interval_minutes = PND_INTERVAL_MINUTES_BY_ASSEMBLY[self._assembly_code]
+        self._pnd_device_set_id: str | int | None = pnd_device_set_id
+        self._pnd_electrometer_id: str | int | None = pnd_electrometer_id
+        self.pnd_data_source: str | None = None
+        self._pnd_portal_production_assembly: int | None = None
 
         # Kdy se naposledy podařilo stáhnout úplně všechna data (bez fallbacku
         # na poslední známá data). Entity vypadají "živě" i při rozbitém
@@ -751,6 +763,10 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_gap_scan = _parse_utc_iso(stored.get("last_gap_scan"))
         if self.pnd_first_timestamp is None:
             self.pnd_first_timestamp = _parse_utc_iso(stored.get("first_timestamp"))
+        if self._pnd_device_set_id is None and stored.get("pnd_device_set_id") is not None:
+            self._pnd_device_set_id = stored["pnd_device_set_id"]
+        if self._pnd_electrometer_id is None and stored.get("pnd_electrometer_id") is not None:
+            self._pnd_electrometer_id = stored["pnd_electrometer_id"]
 
     def _schedule_save_pnd_state(self) -> None:
         """Odloženě uloží časy PND synchronizace na disk (bez blokování startu)."""
@@ -767,6 +783,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if self.pnd_first_timestamp
                     else None
                 ),
+                "pnd_device_set_id": self._pnd_device_set_id,
+                "pnd_electrometer_id": self._pnd_electrometer_id,
             },
             60,
         )
@@ -1270,11 +1288,139 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async_add_external_statistics(self.hass, metadata, statistics)
         return final_sum
 
+    async def _async_fetch_pnd_portal_chunked(
+        self,
+        fetch_start: datetime,
+        fetch_end: datetime,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Stáhne 15min profil z webového PND portálu v 30denních blocích."""
+        if self._pnd_device_set_id is None or self._pnd_electrometer_id is None:
+            discover = getattr(self._client, "discover_pnd_portal_ids", None)
+            if not callable(discover):
+                return [], None
+            resolved = await discover(self._ean)
+            if resolved is None:
+                _LOGGER.warning(
+                    "Pro odběrné místo %s se nepodařilo jednoznačně dohledat "
+                    "identifikátory PND portálu (idDeviceSet / electrometerId); "
+                    "záložní stažení přes webový PND portál přeskočeno.",
+                    mask_ean(self._ean),
+                )
+                return [], None
+            self._pnd_device_set_id, self._pnd_electrometer_id = resolved
+            self._schedule_save_pnd_state()
+
+        local_tz = (
+            dt_util.get_default_time_zone()
+            if hasattr(dt_util, "get_default_time_zone")
+            else dt_util.now().tzinfo
+        )
+        all_entries: list[dict[str, Any]] = []
+        chunk_start = fetch_start
+        max_delta = timedelta(days=PND_PORTAL_MAX_INTERVAL_DAYS)
+
+        while chunk_start < fetch_end:
+            chunk_end = min(chunk_start + max_delta, fetch_end)
+            local_start = dt_util.as_local(chunk_start).replace(tzinfo=None)
+            local_end = dt_util.as_local(chunk_end).replace(tzinfo=None)
+            try:
+                if self._is_production:
+                    primary_assembly = (
+                        self._pnd_portal_production_assembly
+                        or PND_PORTAL_ASSEMBLY_PRODUCTION
+                    )
+                    entries: list[dict[str, Any]] = []
+                    primary_failed = False
+                    try:
+                        response = await self._client.get_pnd_portal_profile(
+                            self._pnd_device_set_id,
+                            self._pnd_electrometer_id,
+                            local_start,
+                            local_end,
+                            production=True,
+                            assembly_id=primary_assembly,
+                        )
+                        entries = portal_profile_to_mepas_entries(
+                            response, local_tz, production=True
+                        )
+                    except CezApiError as err:
+                        primary_failed = True
+                        _LOGGER.debug(
+                            "PND portál výroba (assembly=%s) selhalo pro %s .. %s (%s).",
+                            primary_assembly,
+                            local_start,
+                            local_end,
+                            err,
+                        )
+                    if (
+                        self._pnd_portal_production_assembly is None
+                        and (primary_failed or not entries)
+                    ):
+                        try:
+                            alt_resp = await self._client.get_pnd_portal_profile(
+                                self._pnd_device_set_id,
+                                self._pnd_electrometer_id,
+                                local_start,
+                                local_end,
+                                production=True,
+                                assembly_id=PND_PORTAL_ASSEMBLY_PRODUCTION_ALT,
+                            )
+                            alt_entries = portal_profile_to_mepas_entries(
+                                alt_resp, local_tz, production=True
+                            )
+                        except CezApiError as err:
+                            alt_entries = []
+                            _LOGGER.debug(
+                                "PND portál výroba (assembly=%s) selhalo pro %s .. %s (%s).",
+                                PND_PORTAL_ASSEMBLY_PRODUCTION_ALT,
+                                local_start,
+                                local_end,
+                                err,
+                            )
+                        if alt_entries:
+                            self._pnd_portal_production_assembly = (
+                                PND_PORTAL_ASSEMBLY_PRODUCTION_ALT
+                            )
+                            entries = alt_entries
+                    elif self._pnd_portal_production_assembly is None and entries:
+                        self._pnd_portal_production_assembly = (
+                            PND_PORTAL_ASSEMBLY_PRODUCTION
+                        )
+                    all_entries.extend(entries)
+                else:
+                    response = await self._client.get_pnd_portal_profile(
+                        self._pnd_device_set_id,
+                        self._pnd_electrometer_id,
+                        local_start,
+                        local_end,
+                        production=False,
+                        assembly_id=PND_PORTAL_ASSEMBLY_CONSUMPTION,
+                    )
+                    all_entries.extend(
+                        portal_profile_to_mepas_entries(
+                            response, local_tz, production=False
+                        )
+                    )
+            except (asyncio.CancelledError, CezInvalidCredentialsError):
+                raise
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug(
+                    "PND portál profil pro %s (%s .. %s) selhal (%s), přeskakuji.",
+                    mask_ean(self._ean),
+                    local_start,
+                    local_end,
+                    err,
+                )
+            chunk_start = chunk_end
+
+        return all_entries, "kW"
+
     async def _async_update_pnd_statistics(
         self,
         signals_data: Any = None,
         *,
         force_fetch_start: datetime | None = None,
+        force_fetch_end: datetime | None = None,
         force_write: bool = False,
     ) -> bool:
         if not self._enable_pnd:
@@ -1464,7 +1610,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Zarovnat na začátek celé hodiny, aby u 15min dat nebyly oříznuté
         # první čtvrthodiny a celá hraniční hodina se zbytečně nezahodila.
         fetch_start = fetch_start.replace(minute=0, second=0, microsecond=0)
-        if fetch_start >= now:
+        fetch_end = min(force_fetch_end, now) if force_fetch_end is not None else now
+        if fetch_start >= fetch_end:
             return False
 
         # Diagnostika pnd/status (issue #30) - až tady (po kontrole čerstvosti),
@@ -1493,10 +1640,17 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._partner,
             self._ean,
             fetch_start,
-            now,
+            fetch_end,
             used_assembly_code,
             pnd_max_interval_days_for(used_assembly_code),
             on_chunk_error=_log_chunk_error,
+            stop_on_forbidden=True,
+        )
+
+        mepas_forbidden = any(
+            isinstance(err, CezMepasForbiddenError)
+            or getattr(err, "status_code", None) == 403
+            for err in chunk_errors
         )
 
         # Automatický fallback z 15min ("03") na hodinová data ("05"), pokud
@@ -1506,6 +1660,14 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and chunk_errors
             and not self._is_production
             and used_assembly_code == PND_ASSEMBLY_15MIN
+            and (
+                not mepas_forbidden
+                or (
+                    isinstance(self.pnd_status_info, dict)
+                    and PND_ASSEMBLY_HOURLY
+                    in (self.pnd_status_info.get("codes_found") or ())
+                )
+            )
         ):
             _LOGGER.warning(
                 "Stažení 15min dat (assemblyCode=%s) pro %s selhalo (%s) - "
@@ -1522,14 +1684,60 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._partner,
                 self._ean,
                 fetch_start,
-                now,
+                fetch_end,
                 used_assembly_code,
                 pnd_max_interval_days_for(used_assembly_code),
                 on_chunk_error=_log_chunk_error,
+                stop_on_forbidden=True,
+            )
+            mepas_forbidden = mepas_forbidden or any(
+                isinstance(err, CezMepasForbiddenError)
+                or getattr(err, "status_code", None) == 403
+                for err in chunk_errors
             )
 
-        self._last_pnd_fetch = now
-        self._schedule_save_pnd_state()
+        if raw_points:
+            self.pnd_data_source = "mepas"
+        elif (
+            chunk_errors
+            and mepas_forbidden
+            and callable(getattr(self._client, "get_pnd_portal_profile", None))
+        ):
+            _LOGGER.warning(
+                "MEPAS pnd/data odmítl přístup HTTP 403 pro %s (%s) - "
+                "zkouším záložní stažení přes webový PND portál (pnd.cezdistribuce.cz).",
+                mask_ean(self._ean),
+                chunk_errors[-1],
+            )
+            try:
+                portal_points, portal_unit = await self._async_fetch_pnd_portal_chunked(
+                    fetch_start, fetch_end
+                )
+            except CezInvalidCredentialsError as err:
+                _LOGGER.warning(
+                    "Přihlášení k záložnímu PND portálu pro %s selhalo (%s); "
+                    "ostatní senzory zůstávají funkční.",
+                    mask_ean(self._ean),
+                    err,
+                )
+                portal_points, portal_unit = [], None
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Záložní stažení přes webový PND portál pro %s selhalo (%s); "
+                    "ostatní senzory zůstávají funkční.",
+                    mask_ean(self._ean),
+                    err,
+                )
+                portal_points, portal_unit = [], None
+            if portal_points:
+                raw_points = portal_points
+                unit = portal_unit
+                used_assembly_code = "pnd_portal"
+                self.pnd_data_source = "pnd_portal"
+
+        if force_fetch_end is None:
+            self._last_pnd_fetch = now
+            self._schedule_save_pnd_state()
 
         if not raw_points:
             if chunk_errors:
@@ -1556,8 +1764,12 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Bezpečnostní pojistka (issue #24): krok dat odvozujeme přímo
         # z časových značek odpovědi, ne jen z assemblyCode.
-        expected_interval = PND_INTERVAL_MINUTES_BY_ASSEMBLY.get(
-            used_assembly_code, self._assembly_interval_minutes
+        expected_interval = (
+            15
+            if used_assembly_code == "pnd_portal"
+            else PND_INTERVAL_MINUTES_BY_ASSEMBLY.get(
+                used_assembly_code, self._assembly_interval_minutes
+            )
         )
         interval_minutes = infer_interval_minutes(raw_points, fallback=expected_interval)
         if interval_minutes != expected_interval:
@@ -1577,14 +1789,21 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._ean,
                 used_assembly_code,
                 fetch_start.isoformat(),
-                now.isoformat(),
+                fetch_end.isoformat(),
                 json.dumps(summarize_pnd_points(raw_points), ensure_ascii=False),
             )
         except Exception as err:  # noqa: BLE001 - diagnostika nesmí shodit import
             _LOGGER.debug("Souhrn pnd/data se nepodařil (%s).", err)
 
         complete_points, hourly_buckets, trimmed = process_pnd_points(
-            raw_points, unit, interval_minutes, fetch_start, now
+            raw_points,
+            unit,
+            interval_minutes,
+            fetch_start,
+            fetch_end,
+            trim_trailing_zeros=(
+                force_fetch_end is None or fetch_end >= now - timedelta(hours=6)
+            ),
         )
         if trimmed:
             _LOGGER.debug(
@@ -1646,7 +1865,9 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             prefetched=prefetched,
             known_empty=not has_existing_data,
         )
-        self.last_pnd_timestamp = newest_hour_start + timedelta(hours=1)
+        new_last_ts = newest_hour_start + timedelta(hours=1)
+        if self.last_pnd_timestamp is None or new_last_ts > self.last_pnd_timestamp:
+            self.last_pnd_timestamp = new_last_ts
         if final_total is not None:
             self.pnd_total_kwh = final_total
         if self.pnd_first_timestamp is None or oldest_hour_start < self.pnd_first_timestamp:
@@ -1925,6 +2146,13 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "currency": currency,
             }
 
+            def _filter_batch(key: str) -> dict[datetime, float]:
+                return {
+                    ts: val
+                    for ts, val in self._latest_pnd_batch.get(key, {}).items()
+                    if ts >= start_utc and (end_utc is None or ts < end_utc)
+                }
+
             if self._is_production:
                 if recalculate_costs_only:
                     if not self._enable_costs:
@@ -2011,16 +2239,26 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                     return {**base_summary, "status": "skipped", "reason": "missing_metadata"}
                 await self._async_update_pnd_statistics(
-                    signals_data, force_fetch_start=start_utc
+                    signals_data,
+                    force_fetch_start=start_utc,
+                    force_fetch_end=end_utc,
                 )
                 await self._async_update_monthly_consumption(signals_data)
                 if self.data is not None:
                     self.async_set_updated_data(self.data)
-                return {
+                prod_batch = _filter_batch(STATISTIC_PRODUCTION)
+                prod_summary: dict[str, Any] = {
                     **base_summary,
                     "status": "completed",
-                    "hours": len(self._latest_pnd_batch.get(STATISTIC_PRODUCTION, {})),
+                    "hours": len(prod_batch),
+                    "production_kwh": round(sum(prod_batch.values()), 3),
                 }
+                if STATISTIC_PRODUCTION_COST in self._latest_pnd_batch:
+                    comp_batch = _filter_batch(STATISTIC_PRODUCTION_COST)
+                    prod_summary["production_compensation"] = round(
+                        sum(comp_batch.values()), 2
+                    )
+                return prod_summary
 
             if recalculate_costs_only:
                 if not self._enable_costs:
@@ -2141,14 +2379,38 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                     return {**base_summary, "status": "skipped", "reason": "missing_metadata"}
                 await self._async_update_pnd_statistics(
-                    signals_data, force_fetch_start=start_utc
+                    signals_data,
+                    force_fetch_start=start_utc,
+                    force_fetch_end=end_utc,
                 )
                 await self._async_update_meter_estimate((self.data or {}).get(DATA_READINGS))
+                cons_batch = _filter_batch(STATISTIC_CONSUMPTION)
                 summary = {
                     **base_summary,
                     "status": "completed",
-                    "hours": len(self._latest_pnd_batch.get(STATISTIC_CONSUMPTION, {})),
+                    "hours": len(cons_batch),
+                    "total_kwh": round(sum(cons_batch.values()), 3),
                 }
+                if STATISTIC_CONSUMPTION_VT in self._latest_pnd_batch:
+                    summary["vt_kwh"] = round(
+                        sum(_filter_batch(STATISTIC_CONSUMPTION_VT).values()), 3
+                    )
+                if STATISTIC_CONSUMPTION_NT in self._latest_pnd_batch:
+                    summary["nt_kwh"] = round(
+                        sum(_filter_batch(STATISTIC_CONSUMPTION_NT).values()), 3
+                    )
+                if STATISTIC_COST_VT in self._latest_pnd_batch:
+                    summary["cost_vt"] = round(
+                        sum(_filter_batch(STATISTIC_COST_VT).values()), 2
+                    )
+                if STATISTIC_COST_NT in self._latest_pnd_batch:
+                    summary["cost_nt"] = round(
+                        sum(_filter_batch(STATISTIC_COST_NT).values()), 2
+                    )
+                if STATISTIC_COST_TOTAL in self._latest_pnd_batch:
+                    summary["cost_total"] = round(
+                        sum(_filter_batch(STATISTIC_COST_TOTAL).values()), 2
+                    )
 
             await self._async_update_monthly_consumption(signals_data)
             if self.data is not None:

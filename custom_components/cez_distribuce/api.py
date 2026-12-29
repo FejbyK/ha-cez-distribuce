@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from datetime import datetime
 import hashlib
 import json
 import logging
@@ -30,7 +31,15 @@ if __package__:
         MEPAS_SCOPE,
         MEPAS_TOKEN_EXPIRY_MARGIN_SECONDS,
         MEPAS_TOKEN_URL,
+        PND_PORTAL_ASSEMBLY_CONSUMPTION,
+        PND_PORTAL_ASSEMBLY_PRODUCTION,
+        PND_PORTAL_BASE_URL,
+        PND_PORTAL_DASHBOARD_DATA_URL,
+        PND_PORTAL_DATA_URL,
+        PND_PORTAL_DEFINITION_URL,
+        PND_PORTAL_LOGIN_URL,
     )
+    from .pnd_processing import resolve_pnd_portal_identifiers
 else:
     # Samostatně (diagnostické skripty ve scripts/) - const.py leží ve
     # stejné složce, nebo je natažen přes importlib.
@@ -43,7 +52,15 @@ else:
         MEPAS_SCOPE,
         MEPAS_TOKEN_EXPIRY_MARGIN_SECONDS,
         MEPAS_TOKEN_URL,
+        PND_PORTAL_ASSEMBLY_CONSUMPTION,
+        PND_PORTAL_ASSEMBLY_PRODUCTION,
+        PND_PORTAL_BASE_URL,
+        PND_PORTAL_DASHBOARD_DATA_URL,
+        PND_PORTAL_DATA_URL,
+        PND_PORTAL_DEFINITION_URL,
+        PND_PORTAL_LOGIN_URL,
     )
+    from pnd_processing import resolve_pnd_portal_identifiers
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +77,12 @@ CEZ_DISTRIBUCE_CLIENT_ID = "emiCuDBbivwYxraX.dip.dip.ext.zak.prod.v1"
 CEZ_DISTRIBUCE_BASE_URL = "https://dip.cezdistribuce.cz/irj/portal"
 
 LOGIN_RETRIES = 2
+TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+DEFAULT_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0)
+PND_PORTAL_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
 
 # Mezikroky po přihlášení (Angular aplikace /irj/portal/landing, issue #37).
 # Účet s více prostředími (např. Domácnost + Podnikatel pod jedním e-mailem)
@@ -90,6 +113,17 @@ class CezInvalidCredentialsError(CezAuthError):
 
 class CezApiError(Exception):
     """Obecná chyba API."""
+
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class CezMepasForbiddenError(CezApiError):
+    """MEPAS/AWS Gateway odmítl přístup (HTTP 403)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=403)
 
 
 class CezUnexpectedLoginPageError(CezApiError):
@@ -364,6 +398,7 @@ class CezDistribuceApiClient:
         client_id: str = CEZ_DISTRIBUCE_CLIENT_ID,
         portal_environment: tuple[str, str] | None = None,
         ssl_context: Any = None,
+        retry_delays: tuple[float, ...] = DEFAULT_RETRY_DELAYS,
     ) -> None:
         self._username = username
         self._password = password
@@ -371,6 +406,7 @@ class CezDistribuceApiClient:
         self._client_id = client_id
         self._session = session
         self._ssl_context = ssl_context
+        self._retry_delays = tuple(retry_delays)
 
         # Výběr prostředí portálu (environmentId, partnerId), issue #37.
         # Předvolba z config entry; při každém (re)loginu se vybere znovu.
@@ -405,6 +441,15 @@ class CezDistribuceApiClient:
         self._auth_session: aiohttp.ClientSession | None = None
         self._anon_session: aiohttp.ClientSession | None = None
         self._mepas_session: aiohttp.ClientSession | None = None
+
+        # Samostatná CAS SSO session pro fallback přes webový PND portál
+        # (cookies z dip.cezdistribuce.cz na pnd.cezdistribuce.cz neplatí).
+        self._pnd_portal_host = urllib.parse.urlparse(PND_PORTAL_BASE_URL).hostname
+        self._pnd_portal_cookie_jar = aiohttp.CookieJar()
+        self._pnd_portal_session: aiohttp.ClientSession | None = None
+        self._pnd_portal_logged_in = False
+        self._pnd_portal_login_lock = asyncio.Lock()
+        self._pnd_portal_generation = 0
 
         # Tokeny pro ČEZ API
         self._api_token: str | None = None
@@ -471,9 +516,37 @@ class CezDistribuceApiClient:
             self._mepas_session = aiohttp.ClientSession(**kwargs)
         return self._mepas_session
 
+    async def _sleep_retry(self, retry_index: int) -> None:
+        """Krátká prodleva mezi opakovanými pokusy při dočasné chybě sítě/HTTP."""
+        if not self._retry_delays:
+            return
+        delay = self._retry_delays[min(retry_index, len(self._retry_delays) - 1)]
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+    def _get_pnd_portal_session(self) -> aiohttp.ClientSession:
+        """Znovupoužitá session pro webový PND portál (pnd.cezdistribuce.cz)."""
+        if self._pnd_portal_session is None or self._pnd_portal_session.closed:
+            kwargs: dict[str, Any] = {
+                "cookie_jar": self._pnd_portal_cookie_jar,
+                "max_line_size": 8190 * 4,
+                "max_field_size": 8190 * 4,
+                "timeout": REQUEST_TIMEOUT,
+                "headers": {"User-Agent": PND_PORTAL_USER_AGENT},
+            }
+            if (connector := self._make_connector()) is not None:
+                kwargs["connector"] = connector
+            self._pnd_portal_session = aiohttp.ClientSession(**kwargs)
+        return self._pnd_portal_session
+
     async def async_close(self) -> None:
         """Zavře všechny interní HTTP sessions klienta."""
-        for attr in ("_auth_session", "_anon_session", "_mepas_session"):
+        for attr in (
+            "_auth_session",
+            "_anon_session",
+            "_mepas_session",
+            "_pnd_portal_session",
+        ):
             session = getattr(self, attr)
             if session is not None and not session.closed:
                 await session.close()
@@ -1077,27 +1150,59 @@ class CezDistribuceApiClient:
     async def _mepas_request(
         self, method: str, path: str, json_body: dict | None = None
     ) -> Any:
-        """GET/POST na AWS Gateway s automatickým obnovením MEPAS tokenu."""
+        """GET/POST na AWS Gateway s obnovou tokenu a retry při dočasných chybách."""
         url = f"{AWS_API_GATEWAY_STATIC_URL}/{path}"
 
         last_status: int | None = None
         last_body: str = ""
+        auth_attempt = 0
+        transient_attempt = 0
 
-        for attempt in range(LOGIN_RETRIES):
+        while auth_attempt < LOGIN_RETRIES:
             if not self._mepas_token_valid():
                 await self._ensure_mepas_token()
 
             token_gen = self._mepas_generation
             headers = self._mepas_headers(is_post=(method == "POST"))
             s = self._get_mepas_session()
-            if method == "GET":
-                async with s.get(url, headers=headers) as resp:
-                    text = await resp.text()
-                    status = resp.status
-            else:
-                async with s.post(url, headers=headers, json=json_body or {}) as resp:
-                    text = await resp.text()
-                    status = resp.status
+            try:
+                if method == "GET":
+                    async with s.get(url, headers=headers) as resp:
+                        text = await resp.text()
+                        status = resp.status
+                else:
+                    async with s.post(url, headers=headers, json=json_body or {}) as resp:
+                        text = await resp.text()
+                        status = resp.status
+            except (TimeoutError, aiohttp.ClientError) as err:
+                if transient_attempt < len(self._retry_delays):
+                    _LOGGER.debug(
+                        "MEPAS požadavek %s selhal (%s), opakuji (%d/%d).",
+                        _safe_endpoint(url),
+                        err,
+                        transient_attempt + 1,
+                        len(self._retry_delays),
+                    )
+                    await self._sleep_retry(transient_attempt)
+                    transient_attempt += 1
+                    continue
+                raise
+
+            if status in TRANSIENT_HTTP_STATUSES:
+                if transient_attempt < len(self._retry_delays):
+                    _LOGGER.debug(
+                        "MEPAS vrátil dočasný HTTP %s pro %s, opakuji (%d/%d).",
+                        status,
+                        _safe_endpoint(url),
+                        transient_attempt + 1,
+                        len(self._retry_delays),
+                    )
+                    await self._sleep_retry(transient_attempt)
+                    transient_attempt += 1
+                    continue
+                raise CezApiError(
+                    f"HTTP {status} pro {url}: {text[:300]}", status_code=status
+                )
 
             if status in (401, 403):
                 # DŮLEŽITÉ: uchováváme tělo odpovědi, protože 403 nemusí
@@ -1107,22 +1212,25 @@ class CezDistribuceApiClient:
                 # zalogování těla odpovědi nedá odlišit od skutečně
                 # expirovaného tokenu (viz issue #24).
                 last_status, last_body = status, text
+                auth_attempt += 1
                 _LOGGER.debug(
                     "MEPAS token zřejmě expiroval nebo přístup zamítnut (HTTP %s), "
                     "obnovuji... (pokus %d): %s",
                     status,
-                    attempt + 1,
+                    auth_attempt,
                     text[:300],
                 )
-                if attempt < LOGIN_RETRIES - 1:
+                if auth_attempt < LOGIN_RETRIES:
                     await self._ensure_mepas_token(failed_generation=token_gen)
-                else:
-                    self._mepas_access_token = None
-                    self._mepas_token_expires_at = None
-                continue
+                    continue
+                self._mepas_access_token = None
+                self._mepas_token_expires_at = None
+                break
 
             if status >= 400:
-                raise CezApiError(f"HTTP {status} pro {url}: {text[:300]}")
+                raise CezApiError(
+                    f"HTTP {status} pro {url}: {text[:300]}", status_code=status
+                )
 
             try:
                 return json.loads(text)
@@ -1132,8 +1240,14 @@ class CezDistribuceApiClient:
                 ) from err
 
         detail = f" Poslední odpověď HTTP {last_status}: {last_body[:300]!r}" if last_status else ""
+        if last_status == 403:
+            raise CezMepasForbiddenError(
+                f"Nepodařilo se získat data z: {url} "
+                f"(MEPAS/AWS Gateway odmítl přístup HTTP 403).{detail}"
+            )
         raise CezApiError(
-            f"Nepodařilo se získat data z: {url} (MEPAS auth selhává opakovaně).{detail}"
+            f"Nepodařilo se získat data z: {url} (MEPAS auth selhává opakovaně).{detail}",
+            status_code=last_status,
         )
 
     # ------------------------------------------------------------------
@@ -1166,7 +1280,10 @@ class CezDistribuceApiClient:
                 f"místa (ZDIP-360): {text[:200]}"
             )
         if resp.status >= 400:
-            raise CezApiError(f"HTTP {resp.status} pro {url}: {text[:200] or 'prázdná odpověď'}")
+            raise CezApiError(
+                f"HTTP {resp.status} pro {url}: {text[:200] or 'prázdná odpověď'}",
+                status_code=resp.status,
+            )
         content_type = resp.headers.get("Content-Type", "neznámý")
         if not text.strip():
             self._log_invalid_json_response(resp, text)
@@ -1205,12 +1322,14 @@ class CezDistribuceApiClient:
         json: dict | None = None,
     ) -> Any:
         url = f"{self._base_url}/{path}"
-        for attempt in range(LOGIN_RETRIES):
+        auth_attempt = 0
+        transient_attempt = 0
+        while auth_attempt < LOGIN_RETRIES:
             _LOGGER.debug(
                 "ČEZ API požadavek: %s endpoint=%s pokus=%d/%d",
                 method,
                 _safe_endpoint(url),
-                attempt + 1,
+                auth_attempt + 1,
                 LOGIN_RETRIES,
             )
             if authenticated and not self._api_token:
@@ -1235,15 +1354,45 @@ class CezDistribuceApiClient:
                     async with s.post(url, headers=headers, json=json or {}) as resp:
                         raw = await self._read_json_response(resp, url)
             except _InvalidJsonResponse as err:
-                if err.looks_like_portal_html and attempt < LOGIN_RETRIES - 1:
+                if err.looks_like_portal_html and auth_attempt < LOGIN_RETRIES - 1:
                     _LOGGER.debug(
                         "ČEZ vrátil HTML portál místo JSONu, obnovuji přihlášení... (pokus %d)",
-                        attempt + 1,
+                        auth_attempt + 1,
                     )
                     if authenticated:
                         await self._ensure_auth_relogin(req_gen)
                     else:
                         await self._ensure_anon_token(failed_generation=req_gen)
+                    auth_attempt += 1
+                    continue
+                raise
+            except (TimeoutError, aiohttp.ClientError) as err:
+                if transient_attempt < len(self._retry_delays):
+                    _LOGGER.debug(
+                        "ČEZ API požadavek %s selhal (%s), opakuji (%d/%d).",
+                        _safe_endpoint(url),
+                        err,
+                        transient_attempt + 1,
+                        len(self._retry_delays),
+                    )
+                    await self._sleep_retry(transient_attempt)
+                    transient_attempt += 1
+                    continue
+                raise
+            except CezApiError as err:
+                if (
+                    err.status_code in TRANSIENT_HTTP_STATUSES
+                    and transient_attempt < len(self._retry_delays)
+                ):
+                    _LOGGER.debug(
+                        "ČEZ API vrátil dočasný HTTP %s pro %s, opakuji (%d/%d).",
+                        err.status_code,
+                        _safe_endpoint(url),
+                        transient_attempt + 1,
+                        len(self._retry_delays),
+                    )
+                    await self._sleep_retry(transient_attempt)
+                    transient_attempt += 1
                     continue
                 raise
 
@@ -1251,15 +1400,20 @@ class CezDistribuceApiClient:
             if isinstance(raw, dict) and "statusCode" in raw:
                 status_code = raw["statusCode"]
                 if status_code == 401:
-                    if attempt < LOGIN_RETRIES - 1:
-                        _LOGGER.debug("Token expiroval, obnova... (pokus %d)", attempt + 1)
+                    if auth_attempt < LOGIN_RETRIES - 1:
+                        _LOGGER.debug(
+                            "Token expiroval, obnova... (pokus %d)", auth_attempt + 1
+                        )
                         if authenticated:
                             await self._ensure_auth_relogin(req_gen)
                         else:
                             await self._ensure_anon_token(failed_generation=req_gen)
+                        auth_attempt += 1
                         continue
-                elif status_code == 200:
+                    break
+                if status_code == 200:
                     return raw.get("data", raw)
+                break
             else:
                 return raw.get("data", raw) if isinstance(raw, dict) and "data" in raw else raw
 
@@ -1357,3 +1511,280 @@ class CezDistribuceApiClient:
                 "to": date_to,
             },
         )
+
+    # ------------------------------------------------------------------
+    # Webový PND portál (pnd.cezdistribuce.cz) - fallback při MEPAS 403
+    # ------------------------------------------------------------------
+
+    async def login_pnd_portal(self) -> None:
+        """Přihlásí samostatnou CAS SSO session k webovému PND portálu."""
+        _LOGGER.debug("Přihlašuji se do webového PND portálu (pnd.cezdistribuce.cz)...")
+        if hasattr(self._pnd_portal_cookie_jar, "clear"):
+            self._pnd_portal_cookie_jar.clear()
+        self._pnd_portal_logged_in = False
+
+        s = self._get_pnd_portal_session()
+        async with s.get(PND_PORTAL_LOGIN_URL, allow_redirects=True) as resp:
+            status = resp.status
+            final_url = str(resp.url)
+            html = await resp.text()
+
+        parsed_initial = urllib.parse.urlparse(final_url)
+        soup = BeautifulSoup(html, "html.parser")
+        form = soup.find("form", id="fm1") or soup.find("form")
+        execution_input = (
+            form.find("input", {"name": "execution"}) if form is not None else None
+        )
+        if form is None or execution_input is None:
+            if (
+                parsed_initial.hostname == self._pnd_portal_host
+                and "/cezpnd2" in parsed_initial.path
+                and status < 400
+            ):
+                self._pnd_portal_logged_in = True
+                self._pnd_portal_generation += 1
+                _LOGGER.debug("PND portál session je již přihlášená.")
+                return
+            _log_unexpected_page("PND portal login GET", final_url, status, html)
+            raise CezAuthError("PND portál: přihlašovací formulář CAS nebyl nalezen.")
+
+        form_data: dict[str, str] = {}
+        for input_elem in form.find_all("input"):
+            name = input_elem.get("name")
+            if name:
+                form_data[str(name)] = str(input_elem.get("value", ""))
+        form_data["username"] = self._username
+        form_data["password"] = self._password
+        form_data.setdefault("_eventId", "submit")
+        form_data.setdefault("geolocation", "")
+
+        action_url = urllib.parse.urljoin(final_url, form.get("action") or final_url)
+        async with s.post(
+            action_url,
+            data=form_data,
+            headers={"Referer": final_url},
+            allow_redirects=True,
+        ) as resp:
+            post_status = resp.status
+            post_url = str(resp.url)
+            post_html = await resp.text()
+
+        parsed_post = urllib.parse.urlparse(post_url)
+        post_lower = post_html.lower()
+        if any(
+            marker in post_lower
+            for marker in ("nesprávné", "neplatné", "chybné", "incorrect")
+        ):
+            raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
+        if parsed_post.hostname != self._pnd_portal_host and _is_login_form(post_html):
+            raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
+        if (
+            post_status >= 400
+            or parsed_post.hostname != self._pnd_portal_host
+            or "/cezpnd2" not in parsed_post.path
+        ):
+            _log_unexpected_page("PND portal login POST", post_url, post_status, post_html)
+            raise CezAuthError(
+                f"Přihlášení do PND portálu selhalo (HTTP {post_status}, "
+                f"endpoint={_safe_endpoint(post_url)})."
+            )
+
+        self._pnd_portal_logged_in = True
+        self._pnd_portal_generation += 1
+        _LOGGER.debug("Přihlášení do webového PND portálu OK.")
+
+    async def _ensure_pnd_portal_login(
+        self, *, failed_generation: int | None = None
+    ) -> None:
+        """Zajistí platné přihlášení do PND portálu bezpečně vůči souběžným voláním."""
+        async with self._pnd_portal_login_lock:
+            if failed_generation is None and self._pnd_portal_logged_in:
+                return
+            if (
+                failed_generation is not None
+                and self._pnd_portal_generation != failed_generation
+            ):
+                return
+            await self.login_pnd_portal()
+
+    async def _pnd_portal_request(
+        self,
+        method: str,
+        url: str,
+        json_body: dict[str, Any] | None = None,
+    ) -> Any:
+        """GET/POST na webový PND portál s obnovou session a transient retry."""
+        auth_attempt = 0
+        transient_attempt = 0
+        last_status: int | None = None
+
+        while auth_attempt < LOGIN_RETRIES:
+            if not self._pnd_portal_logged_in:
+                await self._ensure_pnd_portal_login()
+
+            req_gen = self._pnd_portal_generation
+            s = self._get_pnd_portal_session()
+            try:
+                if method == "GET":
+                    async with s.get(url, allow_redirects=True) as resp:
+                        text = await resp.text()
+                        status = resp.status
+                        final_url = str(resp.url)
+                        content_type = resp.headers.get("Content-Type", "")
+                else:
+                    async with s.post(
+                        url, json=json_body or {}, allow_redirects=True
+                    ) as resp:
+                        text = await resp.text()
+                        status = resp.status
+                        final_url = str(resp.url)
+                        content_type = resp.headers.get("Content-Type", "")
+            except (TimeoutError, aiohttp.ClientError) as err:
+                if transient_attempt < len(self._retry_delays):
+                    _LOGGER.debug(
+                        "PND portál požadavek %s selhal (%s), opakuji (%d/%d).",
+                        _safe_endpoint(url),
+                        err,
+                        transient_attempt + 1,
+                        len(self._retry_delays),
+                    )
+                    await self._sleep_retry(transient_attempt)
+                    transient_attempt += 1
+                    continue
+                raise
+
+            last_status = status
+            if status in TRANSIENT_HTTP_STATUSES:
+                if transient_attempt < len(self._retry_delays):
+                    _LOGGER.debug(
+                        "PND portál vrátil dočasný HTTP %s pro %s, opakuji (%d/%d).",
+                        status,
+                        _safe_endpoint(url),
+                        transient_attempt + 1,
+                        len(self._retry_delays),
+                    )
+                    await self._sleep_retry(transient_attempt)
+                    transient_attempt += 1
+                    continue
+                raise CezApiError(
+                    f"HTTP {status} pro {url}: {text[:300]}", status_code=status
+                )
+
+            final_host = urllib.parse.urlparse(final_url).hostname
+            if status in (401, 403) or final_host != self._pnd_portal_host:
+                if auth_attempt < LOGIN_RETRIES - 1:
+                    _LOGGER.debug(
+                        "PND portál session vypršela (HTTP %s, host=%s), přihlašuji znovu.",
+                        status,
+                        final_host,
+                    )
+                    await self._ensure_pnd_portal_login(failed_generation=req_gen)
+                    auth_attempt += 1
+                    continue
+                raise CezApiError(
+                    f"PND portál odmítl přístup (HTTP {status}) pro {_safe_endpoint(url)}.",
+                    status_code=status,
+                )
+
+            if status >= 400:
+                raise CezApiError(
+                    f"HTTP {status} pro {url}: {text[:300]}", status_code=status
+                )
+
+            stripped = text.lstrip().lower()
+            looks_like_html = (
+                "text/html" in content_type.lower()
+                or stripped.startswith("<html")
+                or stripped.startswith("<!doctype")
+            )
+            if looks_like_html:
+                if auth_attempt < LOGIN_RETRIES - 1:
+                    _LOGGER.debug(
+                        "PND portál vrátil HTML místo JSON pro %s, přihlašuji znovu.",
+                        _safe_endpoint(url),
+                    )
+                    await self._ensure_pnd_portal_login(failed_generation=req_gen)
+                    auth_attempt += 1
+                    continue
+                raise CezApiError(
+                    f"Neplatná HTML odpověď z PND portálu ({_safe_endpoint(url)}).",
+                    status_code=status,
+                )
+
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError as err:
+                if auth_attempt < LOGIN_RETRIES - 1:
+                    _LOGGER.debug(
+                        "PND portál vrátil neplatný JSON pro %s, přihlašuji znovu.",
+                        _safe_endpoint(url),
+                    )
+                    await self._ensure_pnd_portal_login(failed_generation=req_gen)
+                    auth_attempt += 1
+                    continue
+                raise CezApiError(
+                    f"Neplatná JSON odpověď z PND portálu ({_safe_endpoint(url)}): {text[:200]!r}",
+                    status_code=status,
+                ) from err
+
+        raise CezApiError(
+            f"Nepodařilo se získat data z PND portálu: {_safe_endpoint(url)}.",
+            status_code=last_status,
+        )
+
+    async def get_pnd_portal_definition(self) -> dict[str, Any]:
+        """Vrátí dostupné sady zařízení a elektroměry z PND window/definition."""
+        data = await self._pnd_portal_request("GET", PND_PORTAL_DEFINITION_URL)
+        return data if isinstance(data, dict) else {}
+
+    async def get_pnd_portal_dashboard_data(self) -> Any:
+        """Vrátí metadata dashboardu PND (idDeviceSet, electrometerId, ean)."""
+        return await self._pnd_portal_request("GET", PND_PORTAL_DASHBOARD_DATA_URL)
+
+    async def discover_pnd_portal_ids(self, ean: str) -> tuple[str | int, str] | None:
+        """Jednoznačně dohledá (idDeviceSet, electrometerId) pro zadaný EAN."""
+        definition = await self.get_pnd_portal_definition()
+        resolved = resolve_pnd_portal_identifiers(ean, definition)
+        if resolved is not None:
+            return resolved
+        dashboard_data: Any = None
+        try:
+            dashboard_data = await self.get_pnd_portal_dashboard_data()
+        except (CezApiError, aiohttp.ClientError, TimeoutError) as err:
+            _LOGGER.debug("PND dashboard/view/data selhalo (%s).", err)
+            return None
+        return resolve_pnd_portal_identifiers(ean, definition, dashboard_data)
+
+    async def get_pnd_portal_profile(
+        self,
+        device_set_id: int | str,
+        electrometer_id: int | str,
+        date_from: datetime,
+        date_to: datetime,
+        *,
+        production: bool = False,
+        assembly_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Stáhne 15min +A/-A profil přes JSON tabulku webového PND portálu."""
+        resolved_assembly = (
+            assembly_id
+            if assembly_id is not None
+            else (
+                PND_PORTAL_ASSEMBLY_PRODUCTION
+                if production
+                else PND_PORTAL_ASSEMBLY_CONSUMPTION
+            )
+        )
+        ds_str = str(device_set_id).strip()
+        body = {
+            "format": "table",
+            "idAssembly": resolved_assembly,
+            "idDeviceSet": int(ds_str) if ds_str.isdigit() else device_set_id,
+            "intervalFrom": date_from.strftime("%d.%m.%Y %H:%M"),
+            "intervalTo": date_to.strftime("%d.%m.%Y %H:%M"),
+            "compareFrom": None,
+            "opmId": None,
+            "electrometerId": str(electrometer_id).strip(),
+        }
+        data = await self._pnd_portal_request("POST", PND_PORTAL_DATA_URL, json_body=body)
+        return data if isinstance(data, dict) else {}

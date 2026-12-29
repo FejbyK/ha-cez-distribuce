@@ -158,6 +158,231 @@ class TestPndProcessing(unittest.TestCase):
         self.assertEqual(baseline_timed[0], datetime(2026, 4, 1, 12, 0, tzinfo=timezone.utc))
         self.assertAlmostEqual(baseline_timed[1], 150.0, places=4)
 
+    def test_parse_pnd_portal_number(self) -> None:
+        self.assertEqual(pnd.parse_pnd_portal_number("6 419,457"), 6419.457)
+        self.assertEqual(pnd.parse_pnd_portal_number("1\u00a0234,5"), 1234.5)
+        self.assertEqual(pnd.parse_pnd_portal_number("2\u202f345,75"), 2345.75)
+        self.assertEqual(pnd.parse_pnd_portal_number("0,602"), 0.602)
+        self.assertIsNone(pnd.parse_pnd_portal_number("   "))
+        self.assertIsNone(pnd.parse_pnd_portal_number(None))
+        self.assertIsNone(pnd.parse_pnd_portal_number("není číslo"))
+        self.assertIsNone(pnd.parse_pnd_portal_number("NaN"))
+        self.assertIsNone(pnd.parse_pnd_portal_number("inf"))
+
+    def test_parse_pnd_portal_timestamps_and_dst(self) -> None:
+        end_of_day = pnd.parse_pnd_portal_timestamp("28.10.2026 24:00", PRAGUE)
+        self.assertEqual(end_of_day, datetime(2026, 10, 28, 23, 0, tzinfo=timezone.utc))
+
+        spring = pnd.parse_pnd_portal_timestamp("29.03.2026 03:00", PRAGUE)
+        self.assertEqual(spring.astimezone(PRAGUE).utcoffset(), timedelta(hours=2))
+
+        autumn = pnd.parse_pnd_portal_timestamp("25.10.2026 24:00", PRAGUE)
+        self.assertEqual(autumn.astimezone(PRAGUE).utcoffset(), timedelta(hours=1))
+
+        with self.assertRaises(ValueError):
+            pnd.parse_pnd_portal_naive("28.10.2026 24:15")
+
+        # Opakovaná podzimní hodina 02:00..02:45 -> 8 odlišných UTC razítek
+        autumn_response = {
+            "hasData": True,
+            "columns": [
+                {"id": "1000", "name": "Čas"},
+                {"id": "2001", "name": "+A [kW]"},
+            ],
+            "values": [
+                {"1000": {"v": "25.10.2026 02:00"}, "2001": {"v": "1,000", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:15"}, "2001": {"v": "1,100", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:30"}, "2001": {"v": "1,200", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:45"}, "2001": {"v": "1,300", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:00"}, "2001": {"v": "1,400", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:15"}, "2001": {"v": "1,500", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:30"}, "2001": {"v": "1,600", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:45"}, "2001": {"v": "1,700", "s": 32}},
+            ],
+        }
+        entries = pnd.portal_profile_to_mepas_entries(autumn_response, PRAGUE)
+        times = [e["time"] for e in entries]
+        self.assertEqual(len(times), 8)
+        self.assertEqual(len(set(times)), 8)
+        self.assertEqual(times[0], "2026-10-25T00:00:00.000Z")
+        self.assertEqual(times[4], "2026-10-25T01:00:00.000Z")
+
+        # Dva po sobě jdoucí podzimní přechody musí správně resetovat fold
+        multi_year = {
+            "hasData": True,
+            "columns": [
+                {"id": "1000", "name": "Čas"},
+                {"id": "2001", "name": "+A [kW]"},
+            ],
+            "values": [
+                {"1000": {"v": "26.10.2025 02:45"}, "2001": {"v": "1,000", "s": 32}},
+                {"1000": {"v": "26.10.2025 02:00"}, "2001": {"v": "1,100", "s": 32}},
+                {"1000": {"v": "26.10.2025 03:00"}, "2001": {"v": "1,200", "s": 32}},
+                {"1000": {"v": "27.10.2025 02:45"}, "2001": {"v": "1,300", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:45"}, "2001": {"v": "2,000", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:00"}, "2001": {"v": "2,100", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:15"}, "2001": {"v": "2,200", "s": 32}},
+            ],
+        }
+        multi_entries = pnd.portal_profile_to_mepas_entries(multi_year, PRAGUE)
+        multi_times = [e["time"] for e in multi_entries]
+        self.assertEqual(len(multi_times), len(set(multi_times)))
+        self.assertIn("2025-10-26T00:45:00.000Z", multi_times)
+        self.assertIn("2025-10-26T01:00:00.000Z", multi_times)
+        self.assertIn("2026-10-25T00:45:00.000Z", multi_times)
+        self.assertIn("2026-10-25T01:00:00.000Z", multi_times)
+
+    def test_portal_profile_consumption_production_and_missing_dst(self) -> None:
+        response = {
+            "hasData": True,
+            "columns": [
+                {"id": "1000", "name": "Čas"},
+                {"id": "2001", "name": "+A [kW]"},
+                {"id": "2002", "name": "-A [kW]"},
+            ],
+            "values": [
+                {"1000": {"v": "25.10.2026 02:15"}, "2001": {"v": "2,000", "s": 32}, "2002": {"v": "0,400", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:30"}, "2001": {"v": "2,000", "s": 32}, "2002": {"v": "0,400", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:45"}, "2001": {"v": "2,000", "s": 32}, "2002": {"v": "0,400", "s": 32}},
+                {"1000": {"v": "25.10.2026 02:00"}, "2001": {"v": "2,000", "s": 32}, "2002": {"v": "0,400", "s": 32}},
+                # Chybějící interval (status 64) uprostřed podzimního přechodu
+                {"1000": {"v": "25.10.2026 02:15"}, "2001": {"v": "", "s": 64}, "2002": {"v": "", "s": 64}},
+                {"1000": {"v": "25.10.2026 02:30"}, "2001": {"v": "4,000", "s": 32}, "2002": {"v": "0,800", "s": 32}},
+            ],
+        }
+        cons_entries = pnd.portal_profile_to_mepas_entries(response, PRAGUE, production=False)
+        prod_entries = pnd.portal_profile_to_mepas_entries(response, PRAGUE, production=True)
+        self.assertEqual(len(cons_entries), 5)
+        self.assertEqual(cons_entries[-1]["time"], "2026-10-25T01:30:00.000Z")
+        self.assertAlmostEqual(cons_entries[-1]["value"], 4.0)
+        self.assertEqual(len(prod_entries), 5)
+        self.assertAlmostEqual(prod_entries[-1]["value"], 0.8)
+
+        # Plný průchod přes process_pnd_points (kW -> kWh)
+        fetch_start = datetime(2026, 10, 24, 22, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 10, 26, 0, 0, tzinfo=timezone.utc)
+        complete, hourly, trimmed = pnd.process_pnd_points(cons_entries, "kW", 15, fetch_start, now)
+        self.assertEqual(trimmed, 0)
+        self.assertEqual(len(complete), 4)
+        self.assertEqual(len(hourly), 1)
+        h_start = datetime(2026, 10, 25, 0, 0, tzinfo=timezone.utc)
+        self.assertAlmostEqual(hourly[h_start], 2.0, places=4)
+
+    def test_resolve_pnd_portal_identifiers(self) -> None:
+        ean = "859182400123456789"
+        other_ean = "859182400999999999"
+
+        # 1. Jednoznačná shoda EAN v definition
+        defn_unique = {
+            "deviceSets": [{"value": 10, "label": "Sada 1"}],
+            "electrometers": [
+                {"value": "ELM-A", "label": f"Měřidlo {other_ean}"},
+                {"value": "ELM-B", "label": f"Měřidlo {ean}"},
+            ],
+        }
+        self.assertEqual(pnd.resolve_pnd_portal_identifiers(ean, defn_unique), (10, "ELM-B"))
+
+        # 2. Nejednoznačné dva elektroměry se stejným EAN bez dashboardu -> None
+        defn_dup = {
+            "deviceSets": [{"value": 10, "label": "Sada 1"}],
+            "electrometers": [
+                {"value": "ELM-OLD", "label": f"Starý {ean}"},
+                {"value": "ELM-NEW", "label": f"Nový {ean}"},
+            ],
+        }
+        self.assertIsNone(pnd.resolve_pnd_portal_identifiers(ean, defn_dup))
+
+        # 3. Rozlišení duplicit přes dashboard_data
+        dash_disambig = [
+            {"idDeviceSet": 42, "electrometerId": "ELM-NEW", "ean": ean},
+        ]
+        self.assertEqual(
+            pnd.resolve_pnd_portal_identifiers(ean, defn_dup, dash_disambig),
+            (42, "ELM-NEW"),
+        )
+
+        # 4. Jediný elektroměr bez EAN v popisku -> povolený fallback
+        defn_single_no_ean = {
+            "deviceSets": [{"value": 7, "label": "Default"}],
+            "electrometers": [{"value": "ELM-ONLY", "label": "Hlavní elektroměr"}],
+        }
+        self.assertEqual(pnd.resolve_pnd_portal_identifiers(ean, defn_single_no_ean), (7, "ELM-ONLY"))
+
+        # 5. Jediný elektroměr s JINÝM 18místným EAN v popisku -> odmítnuto
+        defn_single_wrong_ean = {
+            "deviceSets": [{"value": 7, "label": "Default"}],
+            "electrometers": [{"value": "ELM-OTHER", "label": f"Měřidlo {other_ean}"}],
+        }
+        self.assertIsNone(pnd.resolve_pnd_portal_identifiers(ean, defn_single_wrong_ean))
+
+        # 6. Výběr idDeviceSet podle EAN z více sad
+        defn_multi_sets = {
+            "deviceSets": [
+                {"value": 1, "label": f"Sada {other_ean}"},
+                {"value": 2, "label": f"Sada {ean}"},
+            ],
+            "electrometers": [{"value": "ELM-B", "label": f"Měřidlo {ean}"}],
+        }
+        self.assertEqual(pnd.resolve_pnd_portal_identifiers(ean, defn_multi_sets), (2, "ELM-B"))
+
+    def test_fetch_pnd_chunked_stop_on_forbidden_and_preserve_trailing_zeros(self) -> None:
+        import asyncio
+
+        class _Err(Exception):
+            def __init__(self, status_code: int) -> None:
+                super().__init__(f"HTTP {status_code}")
+                self.status_code = status_code
+
+        class _FailClient:
+            def __init__(self, status_code: int) -> None:
+                self.status_code = status_code
+                self.calls = 0
+
+            async def get_pnd_data(self, **_kwargs):
+                self.calls += 1
+                raise _Err(self.status_code)
+
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        end = datetime(2026, 10, 1, tzinfo=timezone.utc)  # > 3x 90d oken
+
+        c_403 = _FailClient(403)
+        res_403, _ = asyncio.run(
+            pnd.fetch_pnd_chunked(
+                c_403, "p", "e", start, end, "03", 90, stop_on_forbidden=True
+            )
+        )
+        self.assertEqual(res_403, [])
+        self.assertEqual(c_403.calls, 1)
+
+        c_400 = _FailClient(400)
+        res_400, _ = asyncio.run(
+            pnd.fetch_pnd_chunked(
+                c_400, "p", "e", start, end, "03", 90, stop_on_forbidden=True
+            )
+        )
+        self.assertEqual(res_400, [])
+        self.assertEqual(c_400.calls, 4)
+
+        # trim_trailing_zeros=False zachová nulovou spotřebu v historickém okně
+        h0 = datetime(2026, 4, 1, 10, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 4, 1, 12, 0, tzinfo=timezone.utc)
+        raw = [
+            {"time": "2026-04-01T10:15:00.000Z", "value": 2.0},
+            {"time": "2026-04-01T10:30:00.000Z", "value": 2.0},
+            {"time": "2026-04-01T10:45:00.000Z", "value": 2.0},
+            {"time": "2026-04-01T11:00:00.000Z", "value": 2.0},
+            {"time": "2026-04-01T11:15:00.000Z", "value": 0.0},
+            {"time": "2026-04-01T11:30:00.000Z", "value": 0.0},
+            {"time": "2026-04-01T11:45:00.000Z", "value": 0.0},
+            {"time": "2026-04-01T12:00:00.000Z", "value": 0.0},
+        ]
+        _, hourly, trimmed = pnd.process_pnd_points(
+            raw, "kW", 15, h0, now, trim_trailing_zeros=False
+        )
+        self.assertEqual(trimmed, 0)
+        self.assertEqual(len(hourly), 2)
+        self.assertAlmostEqual(hourly[h0 + timedelta(hours=1)], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
