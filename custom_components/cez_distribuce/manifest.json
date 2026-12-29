@@ -15,6 +15,9 @@
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/FejbyK/ha-cez-distribuce/issues",
+  "loggers": [
+    "custom_components.cez_distribuce"
+  ],
   "requirements": [
     "beautifulsoup4>=4.12.0"
   ],
