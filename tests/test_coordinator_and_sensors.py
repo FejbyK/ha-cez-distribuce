@@ -208,6 +208,14 @@ def _install_stubs() -> dict[str, Any]:
     ha_core.callback = lambda fn: fn
     _put("homeassistant.core", ha_core)
 
+    ha_loader = types.ModuleType("homeassistant.loader")
+
+    async def _fake_async_get_integration(_hass, _domain):
+        return types.SimpleNamespace(version="1.4.2")
+
+    ha_loader.async_get_integration = _fake_async_get_integration
+    _put("homeassistant.loader", ha_loader)
+
     ha_ce = types.ModuleType("homeassistant.config_entries")
     ha_ce.ConfigEntry = _FakeEntry
     ha_ce.ConfigFlow = type("ConfigFlow", (), {"__init_subclass__": classmethod(lambda cls, **kw: None)})
@@ -2194,6 +2202,8 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["entry"]["ean_masked"], "8591**********6789")
         self.assertEqual(payload["coordinator"]["hdo_history"]["days_stored"], 2)
         self.assertEqual(payload["coordinator"]["price_schedule_periods"], 1)
+        self.assertFalse(hasattr(diag_mod, "_integration_version"))
+        self.assertEqual(payload["integration"]["version"], "1.4.2")
 
     async def test_mepas_proactive_jwt_expiry_refresh(self) -> None:
         """MEPAS klient proaktivně obnoví token před vypršením JWT `exp`."""

@@ -1,13 +1,12 @@
 """Nativní diagnostika pro integraci ČEZ Distribuce."""
 from __future__ import annotations
 
-import json
 import re
-from pathlib import Path
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.loader import async_get_integration
 
 try:
     from homeassistant.components.diagnostics import async_redact_data
@@ -59,14 +58,6 @@ _EAN_RE = re.compile(r"(?<!\d)\d{18}(?!\d)")
 
 def _mask_eans_in_text(text: str) -> str:
     return _EAN_RE.sub(lambda m: mask_ean(m.group(0)), str(text or ""))
-
-
-def _integration_version() -> str:
-    try:
-        manifest = Path(__file__).with_name("manifest.json")
-        return str(json.loads(manifest.read_text(encoding="utf-8")).get("version", "unknown"))
-    except (OSError, ValueError, TypeError):
-        return "unknown"
 
 
 def _iso(value: Any) -> str | None:
@@ -181,11 +172,13 @@ async def async_get_config_entry_diagnostics(
             ),
         }
 
+    integration = await async_get_integration(hass, DOMAIN)
+
     return {
         "home_assistant": ha_info,
         "integration": {
             "domain": DOMAIN,
-            "version": _integration_version(),
+            "version": str(integration.version),
         },
         "entry": entry_info,
         "coordinator": coord_info,
