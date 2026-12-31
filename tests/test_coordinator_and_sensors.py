@@ -97,9 +97,16 @@ class _FakeServices:
     def async_remove(self, domain: str, service: str) -> None:
         self._services.pop((domain, service), None)
 
-    async def async_call(self, domain: str, service: str, data: dict[str, Any]) -> Any:
+    async def async_call(
+        self,
+        domain: str,
+        service: str,
+        data: dict[str, Any],
+        *,
+        return_response: bool = True,
+    ) -> Any:
         handler, _, _ = self._services[(domain, service)]
-        call = types.SimpleNamespace(data=data)
+        call = types.SimpleNamespace(data=data, return_response=return_response)
         return await handler(call)
 
 
@@ -123,6 +130,7 @@ class _FakeEntry:
         self.title = title
         self.data = data or {}
         self.options = options or {}
+        self.runtime_data: Any = None
 
 
 def _install_stubs() -> dict[str, Any]:
@@ -145,7 +153,12 @@ def _install_stubs() -> dict[str, Any]:
     class _FakeClientSession:
         def __init__(self, *args, **kwargs) -> None:
             self.closed = False
+            self.detached = False
             self.kwargs = kwargs
+
+        def detach(self) -> None:
+            self.detached = True
+            self.closed = True
 
         async def close(self) -> None:
             self.closed = True
@@ -200,8 +213,12 @@ def _install_stubs() -> dict[str, Any]:
     class _UnitOfEnergy(StrEnum):
         KILO_WATT_HOUR = "kWh"
 
+    class _UnitOfTime(StrEnum):
+        MINUTES = "min"
+
     ha_const.Platform = _Platform
     ha_const.UnitOfEnergy = _UnitOfEnergy
+    ha_const.UnitOfTime = _UnitOfTime
     _put("homeassistant.const", ha_const)
 
     ha_core = types.ModuleType("homeassistant.core")
@@ -290,6 +307,16 @@ def _install_stubs() -> dict[str, Any]:
     )
 
     class _SensorEntity:
+        async def async_added_to_hass(self) -> None:
+            pass
+
+        def async_on_remove(self, func) -> None:
+            callbacks = getattr(self, "_on_remove_callbacks", None)
+            if callbacks is None:
+                callbacks = []
+                self._on_remove_callbacks = callbacks
+            callbacks.append(func)
+
         @property
         def name(self):
             return getattr(self, "_attr_name", None)
@@ -318,6 +345,16 @@ def _install_stubs() -> dict[str, Any]:
     ha_bsensor.BinarySensorDeviceClass = types.SimpleNamespace(PROBLEM="problem")
 
     class _BinarySensorEntity:
+        async def async_added_to_hass(self) -> None:
+            pass
+
+        def async_on_remove(self, func) -> None:
+            callbacks = getattr(self, "_on_remove_callbacks", None)
+            if callbacks is None:
+                callbacks = []
+                self._on_remove_callbacks = callbacks
+            callbacks.append(func)
+
         @property
         def name(self):
             return getattr(self, "_attr_name", None)
@@ -442,9 +479,19 @@ def _install_stubs() -> dict[str, Any]:
             self.update_interval = update_interval
             self.config_entry = config_entry
             self.data = None
+            self.last_update_success = True
+            self.last_exception = None
+            self.shutdown_called = False
 
         def async_set_updated_data(self, data) -> None:
             self.data = data
+
+        def async_set_update_error(self, err: Exception) -> None:
+            self.last_exception = err
+            self.last_update_success = False
+
+        async def async_shutdown(self) -> None:
+            self.shutdown_called = True
 
         async def async_refresh(self) -> None:
             self.data = await self._async_update_data()
@@ -455,6 +502,9 @@ def _install_stubs() -> dict[str, Any]:
 
         def __init__(self, coordinator) -> None:
             self.coordinator = coordinator
+
+        async def async_added_to_hass(self) -> None:
+            pass
 
         @property
         def available(self) -> bool:
@@ -1398,7 +1448,7 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         recorder.executor_jobs = 0
         self.assertTrue(await self.cez_init.async_setup_entry(hass, entry))
         restarted_client = clients[1]
-        restarted_coord = hass.data[self.cez_const.DOMAIN][entry.entry_id]
+        restarted_coord = entry.runtime_data
         self.assertEqual(restarted_client.login_calls, 0)
         self.assertEqual(restarted_client.portal_calls, 0)
         self.assertEqual(restarted_client.pnd_calls, 0)
@@ -1442,7 +1492,7 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         hass.store_backing[f"{self.cez_const.DOMAIN}.portal_cache.{ean}"].pop("pnd_snapshot", None)
         recorder.executor_jobs = 0
         self.assertTrue(await self.cez_init.async_setup_entry(hass, entry))
-        legacy_coord = hass.data[self.cez_const.DOMAIN][entry.entry_id]
+        legacy_coord = entry.runtime_data
         self.assertEqual(recorder.executor_jobs, 0)
         self.assertIsNone(legacy_coord.last_pnd_timestamp)
         await asyncio.gather(*bg_tasks)
@@ -1520,7 +1570,7 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.cez_init.async_setup_entry(hass, entry))
         await asyncio.gather(*bg_tasks)
         self.assertEqual(len(reauth_called), 0)
-        coord = hass.data[self.cez_const.DOMAIN][entry.entry_id]
+        coord = entry.runtime_data
         self.assertIn(self.cez_const.DATA_SIGNALS, coord.data)
 
         # Verify lazy _ensure_auth_login in CezDistribuceApiClient when _api_token is None
@@ -3014,12 +3064,10 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
             def __init__(self, mode: str) -> None:
                 self._mode = mode
                 self._state = ""
+                self.closed = False
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *_exc):
-                return None
+            async def close(self) -> None:
+                self.closed = True
 
             def get(self, url: str, **_kwargs):
                 if "/oidc/authorize" in url:
@@ -3210,14 +3258,14 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bg_client.pnd_calls, 1)
 
     async def test_audit_selectors_abort_and_session_cleanup(self) -> None:
-        """Config flow používá EMAIL/PASSWORD s autocomplete, zavře session i při abortu a ihned detekuje duplicitní EAN."""
+        """Config flow používá TEXT/PASSWORD s autocomplete, zavře session i při abortu a ihned detekuje duplicitní EAN."""
         sel = sys.modules["homeassistant.helpers.selector"]
         abort_exc = sys.modules["homeassistant.data_entry_flow"].AbortFlow
 
         user_un = self.cez_flow.STEP_USER_DATA_SCHEMA[self.cez_const.CONF_USERNAME]
         user_pw = self.cez_flow.STEP_USER_DATA_SCHEMA[self.cez_const.CONF_PASSWORD]
         self.assertIsInstance(user_un, sel.TextSelector)
-        self.assertEqual(user_un.config.type, sel.TextSelectorType.EMAIL)
+        self.assertEqual(user_un.config.type, sel.TextSelectorType.TEXT)
         self.assertEqual(user_un.config.autocomplete, "username")
         self.assertEqual(user_pw.config.autocomplete, "current-password")
 
@@ -3269,7 +3317,7 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.close_calls, 1)
         self.assertEqual(signal_calls, 0)
 
-        # Reconfigure má EMAIL selector
+        # Reconfigure má TEXT selector s autocomplete="username"
         reconf_entry = _FakeEntry(
             data={self.cez_const.CONF_USERNAME: "u@e.cz", self.cez_const.CONF_EAN: ean}
         )
@@ -3277,7 +3325,7 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         flow.async_show_form = lambda **kwargs: {"type": "form", **kwargs}  # type: ignore[method-assign]
         reconf = await flow.async_step_reconfigure(None)
         reconf_un = reconf["data_schema"][self.cez_const.CONF_USERNAME]
-        self.assertEqual(reconf_un.config.type, sel.TextSelectorType.EMAIL)
+        self.assertEqual(reconf_un.config.type, sel.TextSelectorType.TEXT)
         self.assertEqual(reconf_un.config.autocomplete, "username")
 
     async def test_audit_api_portal_login_401_and_safe_endpoint(self) -> None:
@@ -3440,7 +3488,8 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         finally:
             self.cez_coord.persistent_notification = orig_pn
         self.assertEqual(hass.store_backing, {})
-        self.assertEqual(dismissed, [f"{self.cez_const.DOMAIN}_currency_mismatch_{ean}"])
+        self.assertIn(f"{self.cez_const.DOMAIN}_currency_mismatch_{entry.entry_id}", dismissed)
+        self.assertIn(f"{self.cez_const.DOMAIN}_currency_mismatch_{ean}", dismissed)
 
         # _async_enrich_partner_and_anlage triggers reauth on CezInvalidCredentialsError
         reauth_hits = 0
@@ -3523,6 +3572,1375 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
                 self.cez_sensor.CezTariffCountdownSensor, self.cez_sensor.CezTimeAwareSensor
             )
         )
+
+    async def test_session_factory_and_api_hardening(self) -> None:
+        """session_factory se použije pro všechny sessions, login nemá falešný reauth a řeší relativní Location."""
+        factory_calls: list[dict[str, Any]] = []
+        created_sessions: list[Any] = []
+
+        class _TrackedSession:
+            def __init__(self, **kw: Any) -> None:
+                self.closed = False
+                self.detached = False
+                self.close_called = False
+                self.kwargs = kw
+
+            def detach(self) -> None:
+                self.detached = True
+                self.closed = True
+
+            async def close(self) -> None:
+                self.close_called = True
+                self.closed = True
+
+        def _factory(**kw: Any) -> _TrackedSession:
+            factory_calls.append(kw)
+            sess = _TrackedSession(**kw)
+            created_sessions.append(sess)
+            return sess
+
+        client = self.cez_api.CezDistribuceApiClient(
+            "u@e.cz", "pw", session_factory=_factory
+        )
+        async with client:
+            client._get_auth_session()
+            client._get_anon_session()
+            client._get_mepas_session()
+            client._get_pnd_portal_session()
+        self.assertEqual(len(factory_calls), 4)
+        for kw in factory_calls:
+            self.assertNotIn("connector", kw)
+            self.assertNotIn("headers", kw)
+        for sess in created_sessions:
+            self.assertTrue(sess.detached)
+            self.assertFalse(sess.close_called)
+
+        # _extract_portal_token odmítne neplatnou odpověď bez úniku hodnot
+        with self.assertRaises(self.cez_api.CezAuthError) as tok_ctx:
+            self.cez_api._extract_portal_token(
+                {"error": "SECRET-VALUE", "refresh_token": "SECRET-RT"}, "token/get"
+            )
+        self.assertIn("refresh_token", str(tok_ctx.exception))
+        self.assertNotIn("SECRET-VALUE", str(tok_ctx.exception))
+        self.assertNotIn("SECRET-RT", str(tok_ctx.exception))
+
+        # _describe_page maskuje číselná ID v cestě
+        class _MinSoup:
+            title = None
+
+            def __init__(self, _html: str, _parser: str = "html.parser") -> None:
+                pass
+
+            def find_all(self, *_a, **_kw):
+                return []
+
+            def get_text(self, *_a, **_kw) -> str:
+                return ""
+
+        orig_bs = self.cez_api.BeautifulSoup
+        self.cez_api.BeautifulSoup = _MinSoup  # type: ignore[assignment]
+        try:
+            page = self.cez_api._describe_page(
+                "https://prodng.cezdis-cloudapps.net/pnd/data/0012345678?foo=secret",
+                400,
+                "",
+            )
+        finally:
+            self.cez_api.BeautifulSoup = orig_bs  # type: ignore[assignment]
+        self.assertEqual(page["path"], "/pnd/data/<redacted>")
+
+        # _resolve_redirect_url podporuje relativní URL i cda://
+        self.assertEqual(
+            self.cez_api._resolve_redirect_url(
+                "https://mepas.cez.cz/cas/oidc/authorize", "/cas/login?service=abc"
+            ),
+            "https://mepas.cez.cz/cas/login?service=abc",
+        )
+        self.assertEqual(
+            self.cez_api._resolve_redirect_url(
+                "https://mepas.cez.cz/cas/login", "cda://validation/?code=1"
+            ),
+            "cda://validation/?code=1",
+        )
+        self.assertEqual(
+            self.cez_api._resolve_redirect_url("https://mepas.cez.cz/cas/login", ""),
+            "",
+        )
+
+        # Úspěšný login na portál nesmí vyhodit CezInvalidCredentialsError kvůli slovu "neplatné" v HTML portálu
+        class _LoginSoup:
+            def __init__(self, html: str, _parser: str = "html.parser") -> None:
+                self._html = html
+
+            def find(self, _tag: str, attrs: dict[str, Any] | None = None):
+                if attrs and attrs.get("name") == "execution" and 'name="execution"' in self._html:
+                    return types.SimpleNamespace(get=lambda k, d=None: "exec-1" if k == "value" else d)
+                return None
+
+        class _OkResp:
+            def __init__(self, status: int, body: str, host: str, path: str, ct: str = "text/html") -> None:
+                self.status = status
+                self._body = body
+                self.url = types.SimpleNamespace(host=host, path=path, query={})
+                self._url_str = f"https://{host}{path}"
+                self.headers = {"Content-Type": ct}
+                self.history = ()
+
+            async def text(self) -> str:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        class _PortalOkSession:
+            closed = False
+
+            def get(self, url: str, **_kw):
+                if "oidcAuthorize" in url:
+                    r = _OkResp(
+                        200,
+                        '<form><input name="execution" value="exec-1"></form>',
+                        "mepas.cez.cz",
+                        "/cas/login",
+                    )
+                    r.url = "https://mepas.cez.cz/cas/login"  # type: ignore[assignment]
+                    return r
+                if "token/get" in url:
+                    return _OkResp(
+                        200,
+                        '{"data": "portal-tok-123"}',
+                        "dip.cezdistribuce.cz",
+                        "/irj/portal/rest-auth-api",
+                        ct="application/json",
+                    )
+                raise AssertionError(f"Unexpected GET {url}")
+
+            def post(self, _url: str, **_kw):
+                return _OkResp(
+                    200,
+                    "<html><body>Portál obsahuje text neplatné zadání v JS šabloně</body></html>",
+                    "dip.cezdistribuce.cz",
+                    "/irj/portal",
+                )
+
+            def request(self, _method: str, _url: str, **_kw):
+                return _OkResp(
+                    200,
+                    '{"statusCode": 200, "data": {"anyCheckNeeded": false}}',
+                    "dip.cezdistribuce.cz",
+                    "/irj/portal/landing",
+                    ct="application/json",
+                )
+
+            async def close(self) -> None:
+                self.closed = True
+
+        self.cez_api.BeautifulSoup = _LoginSoup  # type: ignore[assignment]
+        try:
+            portal_client = self.cez_api.CezDistribuceApiClient("u@e.cz", "ok-pw")
+            portal_client._get_auth_session = lambda: _PortalOkSession()  # type: ignore[method-assign]
+            await portal_client.login()
+            self.assertEqual(portal_client._api_token, "portal-tok-123")
+        finally:
+            self.cez_api.BeautifulSoup = orig_bs  # type: ignore[assignment]
+
+    async def test_service_lifecycle_unload_order_and_bg_auth_stop(self) -> None:
+        """async_setup registruje službu natrvalo, unload zruší tasky před flush/close a bg startup zastaví při auth chybě."""
+        hass = _FakeHass(_FakeRecorder())
+        hass.store_backing = {}
+        self.assertTrue(await self.cez_init.async_setup(hass, {}))
+        self.assertTrue(
+            hass.services.has_service(
+                self.cez_const.DOMAIN, self.cez_const.SERVICE_RECALCULATE_STATISTICS
+            )
+        )
+
+        order: list[str] = []
+
+        class _OrderClient(_FakeApiClient):
+            async def async_close(self) -> None:
+                order.append("client_close")
+
+        entry = _FakeEntry(
+            entry_id="entry-order",
+            data={self.cez_const.CONF_EAN: "859182400100000555"},
+        )
+        coord = self.cez_coord.CezDistribuceCoordinator(
+            hass, _OrderClient([]), ean="859182400100000555", uid="u-ord"
+        )
+
+        orig_flush = coord.async_flush_stores
+
+        async def _tracked_flush() -> None:
+            order.append("flush_stores")
+            await orig_flush()
+
+        coord.async_flush_stores = _tracked_flush  # type: ignore[method-assign]
+
+        async def _long_bg() -> None:
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                order.append("bg_cancelled")
+                raise
+
+        bg_task = asyncio.create_task(_long_bg())
+        coord.track_background_task(bg_task)
+        await asyncio.sleep(0)
+
+        hass.data[self.cez_const.DOMAIN] = {entry.entry_id: coord}
+        hass.config_entries = types.SimpleNamespace(
+            async_unload_platforms=lambda _e, _p: asyncio.sleep(0, result=True)
+        )
+
+        unloaded = await self.cez_init.async_unload_entry(hass, entry)
+        self.assertTrue(unloaded)
+        self.assertEqual(order, ["bg_cancelled", "flush_stores", "client_close"])
+        # Služba zůstává registrovaná i po unloadu posledního entry
+        self.assertTrue(
+            hass.services.has_service(
+                self.cez_const.DOMAIN, self.cez_const.SERVICE_RECALCULATE_STATISTICS
+            )
+        )
+
+        # _async_background_startup po selhání auth v async_refresh nevolá _async_enrich_partner_and_anlage
+        enrich_calls = 0
+
+        class _NoEnrichClient(_FakeApiClient):
+            environment_options: list[dict[str, str]] = []
+            preferred_environment_missing = False
+
+            async def get_supply_points(self):
+                nonlocal enrich_calls
+                enrich_calls += 1
+                return {}
+
+        fail_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            _NoEnrichClient([]),
+            ean="859182400100000556",
+            uid="u-556",
+            enable_hdo=False,
+            enable_readings=False,
+            enable_outages=False,
+            enable_pnd=True,
+        )
+        fail_coord.last_update_success = True
+
+        async def _fail_refresh() -> None:
+            fail_coord.last_update_success = False
+
+        fail_coord.async_refresh = _fail_refresh  # type: ignore[method-assign]
+        await self.cez_init._async_background_startup(
+            hass,
+            entry,
+            _NoEnrichClient([]),
+            fail_coord,
+            "u-556",
+            "859182400100000556",
+            "",
+            "",
+        )
+        self.assertEqual(enrich_calls, 0)
+
+    async def test_recorder_optional_pnd_freshness_and_diagnostics_scrubbing(self) -> None:
+        """Bez recorderu integrace nespadne, PND-only chyba neposune last_successful_update a diagnostika čistí PII."""
+        ean = "859182400100000666"
+        partner = "0099112233"
+        hass = _FakeHass(_FakeRecorder())
+        hass.config.components = set()  # recorder není načtený
+
+        coord_no_rec = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            _FakeApiClient([]),
+            ean=ean,
+            uid="u-norec",
+            partner=partner,
+            anlage="a-norec",
+            enable_pnd=True,
+        )
+        self.assertIsNone(coord_no_rec._get_recorder())
+        self.assertFalse(await coord_no_rec._async_update_pnd_statistics())
+        rec_res = await coord_no_rec.async_recalculate_statistics(days=7)
+        self.assertEqual(rec_res["reason"], "recorder_unavailable")
+
+        # PND-only entry při selhání MEPAS nesmí nastavit last_successful_update
+        hass_with_rec = _FakeHass(_FakeRecorder())
+        cez_api_ref = self.cez_api
+
+        class _PndFailClient(_FakeApiClient):
+            async def get_pnd_data(self, *_a, **_kw):
+                raise cez_api_ref.CezApiError("HTTP 500", status_code=500)
+
+        pnd_only_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass_with_rec,
+            _PndFailClient([]),
+            ean=ean,
+            uid="u-pnd",
+            partner=partner,
+            anlage="a-pnd",
+            om_type="V",
+            enable_outages=False,
+            enable_pnd=True,
+        )
+        await pnd_only_coord._async_update_data()
+        self.assertIsNone(pnd_only_coord.last_successful_update)
+
+        # Diagnostika odstraní EAN, e-mail, partnera i adresu z cache_miss_reason a pnd_status_info.error
+        entry = _FakeEntry(
+            entry_id="entry-diag-scrub",
+            title="Václavské náměstí 1, Praha 1",
+            data={
+                self.cez_const.CONF_USERNAME: "jan.novak@example.cz",
+                self.cez_const.CONF_PASSWORD: "super-secret-pw",
+                self.cez_const.CONF_EAN: ean,
+                "uid": "uid-secret-999",
+                self.cez_const.CONF_PARTNER: partner,
+                self.cez_const.CONF_ANLAGE: "anlage-777",
+            },
+        )
+        pnd_only_coord.cache_miss_reason = (
+            f"chyba načtení: [Errno 13] /config/.storage/cez_distribuce.portal_cache.{ean}"
+        )
+        pnd_only_coord.pnd_status_info = {
+            "error": (
+                f"Fail for jan.novak@example.cz / {partner} / {ean} / "
+                "Václavské náměstí 1, Praha 1 / anlage-777"
+            )
+        }
+        hass_with_rec.data[self.cez_const.DOMAIN] = {entry.entry_id: pnd_only_coord}
+        diag_mod = importlib.import_module("custom_components.cez_distribuce.diagnostics")
+        diag = await diag_mod.async_get_config_entry_diagnostics(hass_with_rec, entry)
+        diag_str = str(diag)
+        for secret in (
+            ean,
+            partner,
+            "jan.novak@example.cz",
+            "super-secret-pw",
+            "Václavské náměstí 1, Praha 1",
+            "anlage-777",
+            "uid-secret-999",
+        ):
+            self.assertNotIn(secret, diag_str)
+
+    async def test_entity_null_guards_single_tariff_and_reconfigure_cleanup(self) -> None:
+        """CezOutageSensor a CezReadingSensor odolají null hodnotám, jednotarif skryje VT/NT a reconfigure čistí prostředí."""
+        hass = _FakeHass(_FakeRecorder())
+        ean = "859182400100000444"
+        entry = _FakeEntry(
+            entry_id="entry-null",
+            title="Doma",
+            data={
+                self.cez_const.CONF_EAN: ean,
+                self.cez_const.CONF_USERNAME: "old@e.cz",
+                self.cez_const.CONF_PARTNER: "old-partner",
+                self.cez_const.CONF_PORTAL_ENVIRONMENT: "D",
+                self.cez_const.CONF_PORTAL_PARTNER: "old-partner",
+                "uid": "old-uid",
+            },
+        )
+        coord = self.cez_coord.CezDistribuceCoordinator(
+            hass, _FakeApiClient([]), ean=ean, uid="old-uid"
+        )
+        coord.data = {
+            self.cez_const.DATA_OUTAGES: None,
+            self.cez_const.DATA_READINGS: [
+                {"datumOdectu": None, "stavVt": "100", "stavNt": "50"}
+            ],
+            self.cez_const.DATA_SIGNALS: {"signals": []},
+        }
+
+        outage_sensor = self.cez_bsensor.CezOutageSensor(coord, entry, ean)
+        self.assertIsNone(outage_sensor.is_on)
+        self.assertEqual(outage_sensor.extra_state_attributes["pocet"], 0)
+
+        reading_sensor = self.cez_sensor.CezReadingSensor(coord, entry, ean, "VT")
+        self.assertEqual(reading_sensor.extra_state_attributes["datum_odectu"], "")
+        total_sensor = self.cez_sensor.CezTotalConsumptionSensor(coord, entry, ean)
+        self.assertEqual(total_sensor.extra_state_attributes["datum_odectu"], "")
+
+        # Jednotarifní OM nesmí vytvářet VT/NT měsíční/denní/odhadové senzory
+        hass.data[self.cez_const.DOMAIN] = {entry.entry_id: coord}
+        added: list[Any] = []
+        await self.cez_sensor.async_setup_entry(hass, entry, added.extend)
+        uids = {ent.unique_id for ent in added}
+        self.assertIn(f"{ean}_monthly_consumption", uids)
+        self.assertIn(f"{ean}_last_day_consumption", uids)
+        self.assertNotIn(f"{ean}_monthly_consumption_vt", uids)
+        self.assertNotIn(f"{ean}_monthly_consumption_nt", uids)
+        self.assertNotIn(f"{ean}_monthly_cost_vt", uids)
+        self.assertNotIn(f"{ean}_last_day_consumption_vt", uids)
+        self.assertNotIn(f"{ean}_meter_estimate_vt", uids)
+
+        # Reconfigure obnoví partnera a smaže zastaralé portal_environment/portal_partner
+        class _ReconfClient(_FakeApiClient):
+            environment_options: list[dict[str, str]] = []
+            portal_environment = None
+
+            async def get_supply_points(self):
+                return {
+                    "vstelleBlocks": {
+                        "blocks": [
+                            {
+                                "vstelles": [
+                                    {"ean": ean, "uid": "new-uid", "partner": "new-partner"}
+                                ]
+                            }
+                        ]
+                    }
+                }
+
+            async def resolve_supply_point_uid(self, _e: str) -> str:
+                return "new-uid"
+
+        flow = self.cez_flow.CezDistribuceConfigFlow()
+        flow.hass = hass
+        flow._get_reconfigure_entry = lambda: entry  # type: ignore[method-assign]
+        flow._create_client = lambda **_kw: _ReconfClient([])  # type: ignore[method-assign]
+        captured_abort: dict[str, Any] = {}
+
+        def _capture_abort(_entry, **kw):
+            captured_abort.update(kw)
+            return {"type": "abort", "reason": "reconfigure_successful"}
+
+        flow.async_update_reload_and_abort = _capture_abort  # type: ignore[method-assign]
+        res = await flow.async_step_reconfigure(
+            {self.cez_const.CONF_USERNAME: "new@e.cz", self.cez_const.CONF_PASSWORD: "new-pw"}
+        )
+        self.assertEqual(res["reason"], "reconfigure_successful")
+        updated_data = captured_abort["data"]
+        self.assertEqual(updated_data[self.cez_const.CONF_PARTNER], "new-partner")
+        self.assertEqual(updated_data["uid"], "new-uid")
+        self.assertNotIn(self.cez_const.CONF_PORTAL_ENVIRONMENT, updated_data)
+        self.assertNotIn(self.cez_const.CONF_PORTAL_PARTNER, updated_data)
+
+    async def test_audit_ha_2026_12_compliance_and_hardening(self) -> None:
+        """Ověří HACS min verzi 2026.12, detach() bez close(), PND UA per-request, Recorder metadata, reauth halt a senzory."""
+        import json
+
+        # 1. hacs.json cílí na HA 2026.12.2 (oprava kritické zranitelnosti HA)
+        hacs_cfg = json.loads((_REPO_ROOT / "hacs.json").read_text(encoding="utf-8"))
+        self.assertEqual(hacs_cfg["homeassistant"], "2026.12.2")
+
+        # 2. Recorder metadata nepoužívá odstraněné has_mean a používá StatisticMeanType.NONE
+        hass = _FakeHass(_FakeRecorder())
+        ean = "859182400100000991"
+        entry = _FakeEntry(
+            entry_id="entry-2026",
+            title="Doma",
+            data={self.cez_const.CONF_EAN: ean},
+        )
+        coord = self.cez_coord.CezDistribuceCoordinator(
+            hass, _FakeApiClient([]), ean=ean, uid="u-2026", config_entry=entry
+        )
+        meta = coord._build_metadata(
+            f"cez_distribuce:{ean}_consumption",
+            "Test",
+            unit_of_measurement="kWh",
+            unit_class="energy",
+        )
+        self.assertNotIn("has_mean", meta)
+        self.assertEqual(meta["mean_type"], self.cez_coord.StatisticMeanType.NONE)
+        self.assertEqual(meta["unit_class"], "energy")
+
+        # 3. Currency mismatch notification_id nesmí obsahovat surový EAN
+        created_nids: list[str] = []
+        orig_pn = self.cez_coord.persistent_notification
+        self.cez_coord.persistent_notification = types.SimpleNamespace(
+            async_create=lambda _h, _msg, **_kw: created_nids.append(_kw["notification_id"]),
+            async_dismiss=lambda _h, _nid: None,
+        )
+        try:
+            eur_hass = _FakeHass(_FakeRecorder(), currency="EUR")
+            self.cez_coord.CezDistribuceCoordinator(
+                eur_hass,
+                _FakeApiClient([]),
+                ean=ean,
+                uid="u-eur",
+                price_schedule=[
+                    {"valid_from": "2026-01-01", "currency": "CZK", "price_vt": 5.0, "price_nt": 3.0}
+                ],
+                config_entry=entry,
+            )
+        finally:
+            self.cez_coord.persistent_notification = orig_pn
+        self.assertEqual(created_nids, [f"{self.cez_const.DOMAIN}_currency_mismatch_{entry.entry_id}"])
+        self.assertNotIn(ean, created_nids[0])
+
+        # 4. login_mepas s session_factory volá detach() a NIKDY close()
+        mepas_sessions: list[Any] = []
+
+        class _MepasFakeResp:
+            def __init__(self, status: int, location: str = "") -> None:
+                self.status = status
+                self.headers = {"Location": location}
+                self.url = "https://mepas.cez.cz/cas/oidc/authorize"
+
+            async def text(self) -> str:
+                return ""
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        class _MepasTrackedSession:
+            def __init__(self, **_kw: Any) -> None:
+                self.closed = False
+                self.detached = False
+                self.close_called = False
+
+            def get(self, _url: str, **_kw):
+                return _MepasFakeResp(500)
+
+            def detach(self) -> None:
+                self.detached = True
+                self.closed = True
+
+            async def close(self) -> None:
+                self.close_called = True
+                self.closed = True
+
+        def _mepas_factory(**kw: Any) -> _MepasTrackedSession:
+            sess = _MepasTrackedSession(**kw)
+            mepas_sessions.append(sess)
+            return sess
+
+        mepas_client = self.cez_api.CezDistribuceApiClient(
+            "u@e.cz", "pw", session_factory=_mepas_factory
+        )
+        with self.assertRaises(self.cez_api.CezAuthError):
+            await mepas_client.login_mepas()
+        self.assertEqual(len(mepas_sessions), 1)
+        self.assertTrue(mepas_sessions[0].detached)
+        self.assertFalse(mepas_sessions[0].close_called)
+
+        # Standalone klient (bez session_factory) naopak close() volá
+        standalone_client = self.cez_api.CezDistribuceApiClient("u@e.cz", "pw")
+        standalone_sess = standalone_client._get_auth_session()
+        await standalone_client.async_close()
+        self.assertTrue(standalone_sess.closed)
+        self.assertFalse(standalone_sess.detached)
+
+        # 5. PND portál posílá User-Agent v každém requestu (ne jen na session)
+        seen_pnd_headers: list[dict[str, Any]] = []
+
+        class _PndHeaderResp:
+            def __init__(self, url: str, body: str, ct: str = "application/json") -> None:
+                self.status = 200
+                self.url = url
+                self._body = body
+                self.headers = {"Content-Type": ct}
+
+            async def text(self) -> str:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        class _PndHeaderSession:
+            closed = False
+
+            def get(self, url: str, **kw):
+                seen_pnd_headers.append(dict(kw.get("headers") or {}))
+                if "dashboard/view" in url:
+                    return _PndHeaderResp(url, "<html></html>", ct="text/html")
+                return _PndHeaderResp(url, '{"deviceSets": []}')
+
+            def post(self, url: str, **kw):
+                seen_pnd_headers.append(dict(kw.get("headers") or {}))
+                return _PndHeaderResp(url, '{"hasData": false}')
+
+            def detach(self) -> None:
+                self.closed = True
+
+        orig_bs = self.cez_api.BeautifulSoup
+
+        class _NoFormSoup:
+            def __init__(self, *_a, **_kw) -> None:
+                pass
+
+            def find(self, *_a, **_kw):
+                return None
+
+        self.cez_api.BeautifulSoup = _NoFormSoup  # type: ignore[assignment]
+        try:
+            pnd_client = self.cez_api.CezDistribuceApiClient(
+                "u@e.cz", "pw", session_factory=lambda **_kw: _PndHeaderSession()
+            )
+            await pnd_client.get_pnd_portal_definition()
+            await pnd_client.get_pnd_portal_profile(
+                1, "elm1", datetime(2026, 5, 1), datetime(2026, 5, 2)
+            )
+            await pnd_client.async_close()
+        finally:
+            self.cez_api.BeautifulSoup = orig_bs  # type: ignore[assignment]
+        self.assertGreaterEqual(len(seen_pnd_headers), 3)
+        for hdrs in seen_pnd_headers:
+            self.assertEqual(hdrs.get("User-Agent"), self.cez_api.PND_PORTAL_USER_AGENT)
+
+        # 6. _describe_page neloguje textové headings ani _text_preview (ochrana PII)
+        class _PiiSoup:
+            title = types.SimpleNamespace(get_text=lambda strip=True: "Přihlášení")
+
+            def __init__(self, *_a, **_kw) -> None:
+                pass
+
+            def find_all(self, tags):
+                if tags == ["h1", "h2", "h3"]:
+                    return [types.SimpleNamespace(get_text=lambda *_a, **_kw: "Jan Novák s.r.o.")]
+                return []
+
+            def get_text(self, *_a, **_kw) -> str:
+                return "Vítejte Jan Novák, Hlavní 123, vyberte účet"
+
+        self.cez_api.BeautifulSoup = _PiiSoup  # type: ignore[assignment]
+        try:
+            page = self.cez_api._describe_page("https://mepas.cez.cz/cas/select", 200, "")
+        finally:
+            self.cez_api.BeautifulSoup = orig_bs  # type: ignore[assignment]
+        self.assertNotIn("headings", page)
+        self.assertNotIn("_text_preview", page)
+        self.assertEqual(page["heading_count"], 1)
+        self.assertNotIn("Jan Novák", str(page))
+        self.assertFalse(self.cez_api._is_generic_portal_page(page))
+
+        # 7. Background auth selhání zastaví periodické dotazování, označí chybu a spustí reauth
+        reauth_count = 0
+
+        def _inc_reauth() -> None:
+            nonlocal reauth_count
+            reauth_count += 1
+
+        bg_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            _FakeApiClient([]),
+            ean=ean,
+            uid="u-bg",
+            partner="001",
+            anlage="002",
+            on_auth_failed=_inc_reauth,
+            config_entry=entry,
+        )
+
+        async def _raise_pnd_auth(*_a, **_kw):
+            raise self.cez_api.CezInvalidCredentialsError("změněné heslo")
+
+        bg_coord._async_update_pnd_statistics = _raise_pnd_auth  # type: ignore[method-assign]
+        await bg_coord.async_sync_pnd_in_background()
+        self.assertEqual(reauth_count, 1)
+        self.assertIsNone(bg_coord.update_interval)
+        self.assertTrue(bg_coord.shutdown_called)
+        self.assertFalse(bg_coord.last_update_success)
+
+        # 8. Služba SupportsResponse.OPTIONAL vrací None když return_response=False a validuje inkluzivních 1095 dní
+        svc_hass = _FakeHass(_FakeRecorder())
+        svc_coord = self.cez_coord.CezDistribuceCoordinator(
+            svc_hass, _FakeApiClient([]), ean=ean, uid="u-svc"
+        )
+        svc_hass.data[self.cez_const.DOMAIN] = {"e1": svc_coord}
+        self.cez_init._async_register_services(svc_hass)
+        no_resp = await svc_hass.services.async_call(
+            self.cez_const.DOMAIN,
+            self.cez_const.SERVICE_RECALCULATE_STATISTICS,
+            {"dry_run": True},
+            return_response=False,
+        )
+        self.assertIsNone(no_resp)
+        with_resp = await svc_hass.services.async_call(
+            self.cez_const.DOMAIN,
+            self.cez_const.SERVICE_RECALCULATE_STATISTICS,
+            {"dry_run": True},
+            return_response=True,
+        )
+        self.assertIsInstance(with_resp, dict)
+        # 1096 inkluzivních dní (start..start+1095) musí selhat na validaci
+        with self.assertRaises(self.cez_init.ServiceValidationError):
+            await svc_hass.services.async_call(
+                self.cez_const.DOMAIN,
+                self.cez_const.SERVICE_RECALCULATE_STATISTICS,
+                {"start_date": "2023-01-01", "end_date": "2026-01-01"},
+            )
+
+        # 9. CezCurrentPriceSensor respektuje enable_hdo=False i se starým DATA_SIGNALS v cache
+        stale_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass, _FakeApiClient([]), ean=ean, uid="u-stale", enable_hdo=False
+        )
+        ha_dt = sys.modules["homeassistant.util.dt"]
+        orig_now = ha_dt._now_override
+        ha_dt._now_override = datetime(2026, 5, 10, 2, 0, tzinfo=PRAGUE)
+        try:
+            stale_coord.data = {
+                self.cez_const.DATA_SIGNALS: {
+                    "signals": [
+                        {"signal": "sig1", "datum": "10.05.2026", "casy": "00:00-06:00"}
+                    ]
+                }
+            }
+            price_entry = _FakeEntry(
+                entry_id="entry-stale",
+                title="Doma",
+                data={
+                    self.cez_const.CONF_EAN: ean,
+                    self.cez_const.CONF_PRICE_VT: 5.5,
+                    self.cez_const.CONF_PRICE_NT: 2.2,
+                },
+            )
+            price_sensor = self.cez_sensor.CezCurrentPriceSensor(
+                stale_coord, price_entry, ean, "sig1"
+            )
+            self.assertEqual(price_sensor.native_value, 5.5)
+            self.assertEqual(price_sensor.extra_state_attributes["stav_hdo"], "VT")
+
+            # 10. Přechod HDO přes půlnoc: atributy CezHdoStateSensor a CezTariffBinarySensor sedí na native_value/is_on
+            overnight_coord = self.cez_coord.CezDistribuceCoordinator(
+                hass, _FakeApiClient([]), ean=ean, uid="u-night", enable_hdo=True
+            )
+            overnight_coord.data = {
+                self.cez_const.DATA_SIGNALS: {
+                    "signals": [
+                        {"signal": "sig1", "datum": "09.05.2026", "casy": "22:00-06:00"},
+                        {"signal": "sig1", "datum": "10.05.2026", "casy": "13:00-15:00"},
+                    ]
+                }
+            }
+            hdo_sensor = self.cez_sensor.CezHdoStateSensor(overnight_coord, entry, ean, "sig1")
+            nt_bin = self.cez_bsensor.CezTariffBinarySensor(
+                overnight_coord, entry, ean, "sig1", self.cez_const.HDO_STATE_NT
+            )
+            self.assertEqual(hdo_sensor.native_value, "NT")
+            self.assertTrue(nt_bin.is_on)
+            self.assertTrue(hdo_sensor.extra_state_attributes["od"].startswith("2026-05-09T22:00:00"))
+            self.assertTrue(hdo_sensor.extra_state_attributes["do"].startswith("2026-05-10T06:00:00"))
+            self.assertTrue(
+                hdo_sensor.extra_state_attributes["dalsi_sepnuti"].startswith("2026-05-10T13:00:00")
+            )
+            self.assertEqual(
+                nt_bin.extra_state_attributes["od"], hdo_sensor.extra_state_attributes["od"]
+            )
+            self.assertEqual(
+                nt_bin.extra_state_attributes["do"], hdo_sensor.extra_state_attributes["do"]
+            )
+        finally:
+            ha_dt._now_override = orig_now
+
+        # 11. CezReadingSensor odolá ne-dict položce a parsuje desetinnou čárku; countdown používá UnitOfTime.MINUTES a async_on_remove
+        coord.data = {self.cez_const.DATA_READINGS: ["not-a-dict"]}
+        rs = self.cez_sensor.CezReadingSensor(coord, entry, ean, "VT")
+        self.assertIsNone(rs.native_value)
+        self.assertEqual(rs.extra_state_attributes, {})
+        coord.data = {self.cez_const.DATA_READINGS: [{"stavVt": "1234,56", "stavNt": "78,9"}]}
+        self.assertAlmostEqual(rs.native_value, 1234.56, places=2)
+        countdown = self.cez_sensor.CezTariffCountdownSensor(coord, entry, ean, "sig1", "NT")
+        self.assertEqual(countdown.native_unit_of_measurement, "min")
+        countdown.hass = hass
+        await countdown.async_added_to_hass()
+        self.assertEqual(len(getattr(countdown, "_on_remove_callbacks", [])), 1)
+
+        # 12. Diagnostika čistí dynamická PND ID, ale nepoškodí "HTTP 403" krátkým ID "403"
+        diag_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass, _FakeApiClient([]), ean=ean, uid="u-diag"
+        )
+        diag_coord._pnd_device_set_id = 403
+        diag_coord._pnd_electrometer_id = "ELM-SECRET-98765"
+        diag_coord.pnd_status_info = {"error": "HTTP 403 for ELM-SECRET-98765"}
+        hass.data[self.cez_const.DOMAIN] = {entry.entry_id: diag_coord}
+        diag_mod = importlib.import_module("custom_components.cez_distribuce.diagnostics")
+        diag_out = await diag_mod.async_get_config_entry_diagnostics(hass, entry)
+        err_text = diag_out["coordinator"]["pnd_status_info"]["error"]
+        self.assertIn("HTTP 403", err_text)
+        self.assertNotIn("ELM-SECRET-98765", err_text)
+
+        # 13. _async_load_supply_points vyfiltruje odběrná místa bez EAN
+        class _EmptyEanClient(_FakeApiClient):
+            environment_options: list[dict[str, str]] = []
+            portal_environment = None
+
+            async def get_supply_points(self):
+                return {
+                    "vstelleBlocks": {
+                        "blocks": [
+                            {
+                                "vstelles": [
+                                    {"ean": "", "uid": "bad"},
+                                    {"uid": "missing-ean"},
+                                    {"ean": ean, "uid": "ok"},
+                                ]
+                            }
+                        ]
+                    }
+                }
+
+        cf = self.cez_flow.CezDistribuceConfigFlow()
+        cf.hass = hass
+        loaded_pts = await cf._async_load_supply_points(_EmptyEanClient([]))
+        self.assertEqual([p["ean"] for p in loaded_pts], [ean])
+
+    async def test_full_review_audit_fixes(self) -> None:
+        """Ověří opravy z kompletního auditu před HACS/Marketplace full review."""
+        import json
+
+        ean = "859182400100000888"
+
+        # 1. Paralelní CezInvalidCredentialsError odešle login jen jednou (ne 2x)
+        auth_client = self.cez_api.CezDistribuceApiClient("u@e.cz", "wrong")
+        login_calls = 0
+
+        async def _slow_bad_login() -> None:
+            nonlocal login_calls
+            login_calls += 1
+            await asyncio.sleep(0.01)
+            raise self.cez_api.CezInvalidCredentialsError("bad pw")
+
+        auth_client.login = _slow_bad_login  # type: ignore[method-assign]
+        res_pair = await asyncio.gather(
+            auth_client._ensure_auth_login(),
+            auth_client._ensure_auth_login(),
+            return_exceptions=True,
+        )
+        self.assertEqual(login_calls, 1)
+        self.assertTrue(
+            all(isinstance(r, self.cez_api.CezInvalidCredentialsError) for r in res_pair)
+        )
+
+        # 2. Čerstvý MEPAS token při HTTP 403 neopakuje login_mepas() a nemaže platný token
+        mepas_client = self.cez_api.CezDistribuceApiClient(
+            "u@e.cz", "pw", retry_delays=(0.0,)
+        )
+        mepas_logins = 0
+
+        async def _fresh_mepas_login() -> None:
+            nonlocal mepas_logins
+            mepas_logins += 1
+            mepas_client._mepas_access_token = "fresh-tok"
+            mepas_client._mepas_token_expires_at = None
+            mepas_client._mepas_generation += 1
+
+        class _Always403Resp:
+            status = 403
+
+            async def text(self) -> str:
+                return '{"message": "Forbidden"}'
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+        class _Always403Session:
+            closed = False
+
+            def get(self, *_a, **_kw):
+                return _Always403Resp()
+
+            def post(self, *_a, **_kw):
+                return _Always403Resp()
+
+            async def close(self) -> None:
+                self.closed = True
+
+        mepas_client.login_mepas = _fresh_mepas_login  # type: ignore[method-assign]
+        mepas_client._mepas_session = _Always403Session()  # type: ignore[assignment]
+        with self.assertRaises(self.cez_api.CezMepasForbiddenError):
+            await mepas_client.get_pnd_status("001")
+        with self.assertRaises(self.cez_api.CezMepasForbiddenError):
+            await mepas_client.get_pnd_data("001", ean, "a", "b", "03")
+        # Obě 403 volání provedla dohromady jen 1 login_mepas(), ne 4!
+        self.assertEqual(mepas_logins, 1)
+        self.assertEqual(mepas_client._mepas_access_token, "fresh-tok")
+
+        # 3. _looks_like_invalid_credentials_html ignoruje JS v <script>, ale chytí viditelný text
+        orig_bs = self.cez_api.BeautifulSoup
+
+        class _SimpleSoup:
+            def __init__(self, html: str, *_a) -> None:
+                self._html = html
+
+            def find(self, *_a, **_kw):
+                return None
+
+        self.cez_api.BeautifulSoup = _SimpleSoup  # type: ignore[assignment]
+        try:
+            self.assertFalse(
+                self.cez_api._looks_like_invalid_credentials_html(
+                    '<html><script>const err = "incorrect password";</script><body>Vítejte</body></html>'
+                )
+            )
+            self.assertTrue(
+                self.cez_api._looks_like_invalid_credentials_html(
+                    "<html><body><div class='err'>Nesprávné přihlašovací údaje</div></body></html>"
+                )
+            )
+        finally:
+            self.cez_api.BeautifulSoup = orig_bs  # type: ignore[assignment]
+
+        # 4. _request_with_retry zachová statusCode z JSON obálky a opakuje transient 503
+        retry_client = self.cez_api.CezDistribuceApiClient(
+            "u@e.cz", "pw", retry_delays=(0.0,)
+        )
+        retry_client._api_token = "tok"
+
+        class _JsonResp:
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self.status = 200
+                self.url = "https://dip.cezdistribuce.cz/irj/portal/x"
+                self.headers = {"Content-Type": "application/json"}
+                self.history: list[Any] = []
+                self._body = json.dumps(payload)
+
+            async def text(self) -> str:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return None
+
+        class _SeqSession:
+            closed = False
+
+            def __init__(self, items: list[Any]) -> None:
+                self._items = list(items)
+                self.calls = 0
+
+            def get(self, *_a, **_kw):
+                self.calls += 1
+                return self._items.pop(0)
+
+            async def close(self) -> None:
+                self.closed = True
+
+        s_retry = _SeqSession([_JsonResp({"statusCode": 503}), _JsonResp({"statusCode": 500})])
+        retry_client._auth_session = s_retry  # type: ignore[assignment]
+        with self.assertRaises(self.cez_api.CezApiError) as err500:
+            await retry_client._auth_get("x")
+        self.assertEqual(s_retry.calls, 2)
+        self.assertEqual(err500.exception.status_code, 500)
+
+        # 5. FVE s enable_outages=True nepotřebuje autentizovaný DIP login (needs_portal_auth == False)
+        hass = _FakeHass(_FakeRecorder(), currency="CZK")
+        fve_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            _FakeApiClient([]),
+            ean=ean,
+            uid="u-fve",
+            om_type="V",
+            enable_outages=True,
+            enable_pnd=True,
+        )
+        self.assertTrue(fve_coord.needs_portal_fetch)
+        self.assertFalse(fve_coord.needs_portal_auth)
+
+        # 6. CezHdoStateSensor vrací None místo "Neznámý" při chybějících datech
+        entry = _FakeEntry(entry_id="entry-full", title="Doma", data={self.cez_const.CONF_EAN: ean})
+        hdo_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass, _FakeApiClient([]), ean=ean, uid="u-hdo"
+        )
+        hdo_coord.data = {}
+        hdo_sensor = self.cez_sensor.CezHdoStateSensor(hdo_coord, entry, ean, "sig1")
+        self.assertIsNone(hdo_sensor.native_value)
+        nt_bin = self.cez_bsensor.CezTariffBinarySensor(
+            hdo_coord, entry, ean, "sig1", self.cez_const.HDO_STATE_NT
+        )
+        self.assertIsNone(nt_bin.extra_state_attributes["stav_hdo"])
+
+        # 7. Dočasně prázdné signals=[] u enable_hdo=True NEMAŽE existující HDO entity z registru
+        removed_ids: list[str] = []
+        fake_er = sys.modules["homeassistant.helpers.entity_registry"]
+        orig_er_get = fake_er.async_get
+        fake_er.async_get = lambda _h: types.SimpleNamespace(
+            async_get_entity_id=lambda domain, _dom, uid: f"{domain}.{uid}",
+            async_remove=removed_ids.append,
+        )
+        try:
+            empty_sig_coord = self.cez_coord.CezDistribuceCoordinator(
+                hass, _FakeApiClient([]), ean=ean, uid="u-empty", enable_hdo=True
+            )
+            empty_sig_coord.data = {self.cez_const.DATA_SIGNALS: {"signals": []}}
+            entry.runtime_data = empty_sig_coord
+            await self.cez_sensor.async_setup_entry(hass, entry, lambda _e: None)
+            await self.cez_bsensor.async_setup_entry(hass, entry, lambda _e: None)
+            self.assertNotIn(f"sensor.{ean}_hdo_state", removed_ids)
+            self.assertNotIn(f"binary_sensor.{ean}_low_tariff", removed_ids)
+
+            # Naopak při explicitním enable_hdo=False se HDO entity smažou
+            removed_ids.clear()
+            disabled_hdo_coord = self.cez_coord.CezDistribuceCoordinator(
+                hass, _FakeApiClient([]), ean=ean, uid="u-off", enable_hdo=False
+            )
+            disabled_hdo_coord.data = {}
+            entry.runtime_data = disabled_hdo_coord
+            await self.cez_sensor.async_setup_entry(hass, entry, lambda _e: None)
+            await self.cez_bsensor.async_setup_entry(hass, entry, lambda _e: None)
+            self.assertIn(f"sensor.{ean}_hdo_state", removed_ids)
+            self.assertIn(f"binary_sensor.{ean}_low_tariff", removed_ids)
+        finally:
+            fake_er.async_get = orig_er_get
+
+        # 8. CezOutageSensor omezí velké atributy pod 16 KB limit Recorderu
+        huge_outages = [
+            {"id": i, "popis": "X" * 1000, "ulice": list(range(50))}
+            for i in range(40)
+        ]
+        hdo_coord.data = {self.cez_const.DATA_OUTAGES: huge_outages}
+        outage_sensor = self.cez_bsensor.CezOutageSensor(hdo_coord, entry, ean)
+        outage_attrs = outage_sensor.extra_state_attributes
+        self.assertEqual(outage_attrs["pocet"], 40)
+        self.assertTrue(outage_attrs["zkraceno"])
+        self.assertLessEqual(len(outage_attrs["poruchy_odstavky"]), 20)
+        self.assertLess(
+            len(json.dumps(outage_attrs, ensure_ascii=False).encode("utf-8")), 16384
+        )
+
+        # 9. CezTariffBoundarySensor a Countdown respektují vícedenní přechod přes půlnoc
+        ha_dt = sys.modules["homeassistant.util.dt"]
+        orig_now = ha_dt._now_override
+        ha_dt._now_override = datetime(2026, 5, 10, 2, 0, tzinfo=PRAGUE)
+        try:
+            hdo_coord.data = {
+                self.cez_const.DATA_SIGNALS: {
+                    "signals": [
+                        {"signal": "sig1", "datum": "09.05.2026", "casy": "22:00-06:00"},
+                        {"signal": "sig1", "datum": "10.05.2026", "casy": "13:00-15:00"},
+                    ]
+                }
+            }
+            nt_start = self.cez_sensor.CezTariffBoundarySensor(
+                hdo_coord, entry, ean, "sig1", self.cez_const.HDO_STATE_NT, "start"
+            )
+            nt_end = self.cez_sensor.CezTariffBoundarySensor(
+                hdo_coord, entry, ean, "sig1", self.cez_const.HDO_STATE_NT, "end"
+            )
+            nt_cd = self.cez_sensor.CezTariffCountdownSensor(
+                hdo_coord, entry, ean, "sig1", self.cez_const.HDO_STATE_NT
+            )
+            self.assertEqual(nt_start.native_value, "22:00")
+            self.assertEqual(nt_end.native_value, "06:00")
+            self.assertEqual(nt_cd.native_value, 240)
+        finally:
+            ha_dt._now_override = orig_now
+
+        # 10. Repairs API pro neshodu měny
+        created_issues: list[tuple[str, str, dict[str, Any]]] = []
+        deleted_issues: list[tuple[str, str]] = []
+        orig_ir = self.cez_coord.ir
+        self.cez_coord.ir = types.SimpleNamespace(
+            IssueSeverity=types.SimpleNamespace(WARNING="warning"),
+            async_create_issue=lambda _h, dom, iid, **kw: created_issues.append((dom, iid, kw)),
+            async_delete_issue=lambda _h, dom, iid: deleted_issues.append((dom, iid)),
+        )
+        try:
+            eur_hass = _FakeHass(_FakeRecorder(), currency="EUR")
+            self.cez_coord.CezDistribuceCoordinator(
+                eur_hass,
+                _FakeApiClient([]),
+                ean=ean,
+                uid="u-ir",
+                price_schedule=[
+                    {"valid_from": "2026-01-01", "currency": "CZK", "price_vt": 5.0, "price_nt": 3.0}
+                ],
+                config_entry=entry,
+            )
+            await self.cez_coord.async_remove_storage_for_ean(
+                eur_hass, ean, entry_id=entry.entry_id
+            )
+        finally:
+            self.cez_coord.ir = orig_ir
+        self.assertEqual(len(created_issues), 1)
+        self.assertEqual(created_issues[0][2]["translation_key"], "currency_mismatch")
+        self.assertIn(
+            (self.cez_const.DOMAIN, f"{self.cez_const.DOMAIN}_currency_mismatch_{entry.entry_id}"),
+            deleted_issues,
+        )
+
+        # 11. ConfigFlow: chyba při načítání HDO signálů vrátí hdo_load_failed místo tichého jednotarifu
+        class _FailSignalsClient(_FakeApiClient):
+            environment_options: list[dict[str, str]] = []
+            portal_environment = None
+
+            async def get_supply_points(self):
+                return {
+                    "vstelleBlocks": {
+                        "blocks": [
+                            {
+                                "vstelles": [
+                                    {"ean": ean, "uid": "u1", "partner": "p1", "typ": "S"}
+                                ]
+                            }
+                        ]
+                    }
+                }
+
+            async def get_signals(self, _ean: str):
+                raise RuntimeError("portal down")
+
+        flow = self.cez_flow.CezDistribuceConfigFlow()
+        flow.hass = hass
+        flow._create_client = lambda **_kw: _FailSignalsClient([])  # type: ignore[method-assign]
+        flow.async_set_unique_id = lambda _uid: asyncio.sleep(0)
+        flow._abort_if_unique_id_configured = lambda: None
+        flow.async_show_form = lambda **kw: {"type": "form", **kw}  # type: ignore[method-assign]
+        step_res = await flow.async_step_user(
+            {self.cez_const.CONF_USERNAME: "u@e.cz", self.cez_const.CONF_PASSWORD: "pw"}
+        )
+        self.assertEqual(step_res["step_id"], "user")
+        self.assertEqual(step_res["errors"]["base"], "hdo_load_failed")
+
+        # 12. services.yaml má response.optional: true a strings/en/cs mají shodu klíčů vč. exceptions/issues
+        svc_yaml = (_REPO_ROOT / "custom_components/cez_distribuce/services.yaml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("response:\n    optional: true", svc_yaml)
+        base_tr = _REPO_ROOT / "custom_components/cez_distribuce"
+        tr_strings = json.loads((base_tr / "strings.json").read_text("utf-8"))
+        tr_en = json.loads((base_tr / "translations/en.json").read_text("utf-8"))
+        tr_cs = json.loads((base_tr / "translations/cs.json").read_text("utf-8"))
+        self.assertEqual(tr_strings, tr_en)
+        self.assertIn("exceptions", tr_strings)
+        self.assertIn("issues", tr_strings)
+        self.assertEqual(set(tr_strings["exceptions"]), set(tr_cs["exceptions"]))
+        self.assertEqual(set(tr_strings["issues"]), set(tr_cs["issues"]))
+
+    async def test_additional_pre_release_audit_fixes(self) -> None:
+        """Ověří opravy nalezené při finální kontrole před HACS/Marketplace releasem."""
+        ean = "859182400100000777"
+        entry = _FakeEntry(
+            entry_id="entry-final-audit",
+            title="Doma",
+            data={
+                self.cez_const.CONF_EAN: ean,
+                self.cez_const.CONF_PRICE_VT: 5.0,
+                self.cez_const.CONF_PRICE_NT: 2.5,
+            },
+        )
+        ha_dt = sys.modules["homeassistant.util.dt"]
+        orig_now = ha_dt._now_override
+
+        # 1. Noční přechod HDO: v aktivním nočním NT (02:00) ukazuje VT boundary/countdown příští VT (06:00-13:00)
+        ha_dt._now_override = datetime(2026, 5, 10, 2, 0, tzinfo=PRAGUE)
+        try:
+            hass = _FakeHass(_FakeRecorder(), currency="CZK")
+            hdo_coord = self.cez_coord.CezDistribuceCoordinator(
+                hass, _FakeApiClient([]), ean=ean, uid="u-vt-night"
+            )
+            hdo_coord.data = {
+                self.cez_const.DATA_SIGNALS: {
+                    "signals": [
+                        {"signal": "sig1", "datum": "09.05.2026", "casy": "22:00-06:00"},
+                        {"signal": "sig1", "datum": "10.05.2026", "casy": "13:00-15:00"},
+                    ]
+                }
+            }
+            vt_start = self.cez_sensor.CezTariffBoundarySensor(
+                hdo_coord, entry, ean, "sig1", self.cez_const.HDO_STATE_VT, "start"
+            )
+            vt_end = self.cez_sensor.CezTariffBoundarySensor(
+                hdo_coord, entry, ean, "sig1", self.cez_const.HDO_STATE_VT, "end"
+            )
+            vt_cd = self.cez_sensor.CezTariffCountdownSensor(
+                hdo_coord, entry, ean, "sig1", self.cez_const.HDO_STATE_VT
+            )
+            self.assertEqual(vt_start.native_value, "06:00")
+            self.assertEqual(vt_end.native_value, "13:00")
+            self.assertEqual(vt_cd.native_value, 660)
+        finally:
+            ha_dt._now_override = orig_now
+
+        # 2. enable_costs=False u spotřeby a currency_mismatch nesmí vystavovat náklady / špatnou měnu
+        ha_dt._now_override = datetime(2026, 5, 10, 12, 0, tzinfo=PRAGUE)
+        try:
+            rec = _FakeRecorder()
+            ts_hour = datetime(2026, 5, 9, 10, 0, tzinfo=timezone.utc)
+            for stat_id, val in (
+                (f"cez_distribuce:{ean}_consumption", 2.0),
+                (f"cez_distribuce:{ean}_consumption_vt", 1.5),
+                (f"cez_distribuce:{ean}_consumption_nt", 0.5),
+                (f"cez_distribuce:{ean}_cost_vt", 7.5),
+                (f"cez_distribuce:{ean}_cost_nt", 1.25),
+                (f"cez_distribuce:{ean}_cost_total", 8.75),
+            ):
+                rec.add_external_statistics(
+                    {"statistic_id": stat_id},
+                    [{"start": ts_hour, "state": val, "sum": val}],
+                )
+
+            hass_czk = _FakeHass(rec, currency="CZK")
+            no_cost_coord = self.cez_coord.CezDistribuceCoordinator(
+                hass_czk,
+                _FakeApiClient([]),
+                ean=ean,
+                uid="u-nocost",
+                enable_costs=False,
+            )
+            no_cost_coord.last_pnd_timestamp = datetime(2026, 5, 10, 0, 0, tzinfo=timezone.utc)
+            await no_cost_coord._async_update_monthly_consumption()
+            self.assertIsNotNone(no_cost_coord.monthly_consumption)
+            self.assertIsNone(no_cost_coord.monthly_consumption["cost_total"])
+            self.assertIsNone(no_cost_coord.monthly_consumption["cost_vt"])
+            self.assertIsNone(no_cost_coord.monthly_consumption["cost_nt"])
+            self.assertIsNotNone(no_cost_coord.last_day_consumption)
+            self.assertIsNone(no_cost_coord.last_day_consumption["cost_total"])
+            m_sens = self.cez_sensor.CezMonthlyConsumptionSensor(no_cost_coord, entry, ean)
+            self.assertNotIn("naklady_mesic", m_sens.extra_state_attributes)
+
+            # currency_mismatch (kalendář CZK, HA v EUR) -> cost senzory i CezCurrentPriceSensor vrací None
+            hass_eur = _FakeHass(rec, currency="EUR")
+            mismatch_coord = self.cez_coord.CezDistribuceCoordinator(
+                hass_eur,
+                _FakeApiClient([]),
+                ean=ean,
+                uid="u-mismatch",
+                enable_costs=True,
+                price_schedule=[
+                    {
+                        "valid_from": "2026-01-01",
+                        "currency": "CZK",
+                        "price_vt": 5.0,
+                        "price_nt": 2.5,
+                    }
+                ],
+                config_entry=entry,
+            )
+            mismatch_coord.data = {
+                self.cez_const.DATA_SIGNALS: {
+                    "signals": [
+                        {"signal": "sig1", "datum": "10.05.2026", "casy": "00:00-06:00"}
+                    ]
+                }
+            }
+            mismatch_coord.last_pnd_timestamp = datetime(2026, 5, 10, 0, 0, tzinfo=timezone.utc)
+            await mismatch_coord._async_update_monthly_consumption()
+            self.assertIsNone(mismatch_coord.monthly_consumption["cost_total"])
+            self.assertIsNone(mismatch_coord.last_day_consumption["cost_total"])
+            cost_sens = self.cez_sensor.CezMonthlyCostSensor(mismatch_coord, entry, ean)
+            self.assertIsNone(cost_sens.native_value)
+            price_sens = self.cez_sensor.CezCurrentPriceSensor(
+                mismatch_coord, entry, ean, "sig1"
+            )
+            self.assertIsNone(price_sens.native_value)
+            self.assertEqual(price_sens.extra_state_attributes["neshoda_meny"], "CZK")
+            self.assertIsNone(price_sens.extra_state_attributes["cena_vt"])
+
+            # Výroba s currency_mismatch také nevystaví starou CZK kompenzaci v EUR
+            rec_prod = _FakeRecorder()
+            rec_prod.add_external_statistics(
+                {"statistic_id": f"cez_distribuce:{ean}_production"},
+                [{"start": ts_hour, "state": 3.0, "sum": 3.0}],
+            )
+            rec_prod.add_external_statistics(
+                {"statistic_id": f"cez_distribuce:{ean}_production_cost"},
+                [{"start": ts_hour, "state": 9.0, "sum": 9.0}],
+            )
+            hass_prod_eur = _FakeHass(rec_prod, currency="EUR")
+            prod_mismatch = self.cez_coord.CezDistribuceCoordinator(
+                hass_prod_eur,
+                _FakeApiClient([]),
+                ean=ean,
+                uid="u-prod-mm",
+                om_type="V",
+                enable_costs=True,
+                price_schedule=[
+                    {
+                        "valid_from": "2026-01-01",
+                        "currency": "CZK",
+                        "price_production": 3.0,
+                    }
+                ],
+                config_entry=entry,
+            )
+            prod_mismatch.last_pnd_timestamp = datetime(2026, 5, 10, 0, 0, tzinfo=timezone.utc)
+            await prod_mismatch._async_update_monthly_consumption()
+            self.assertIsNone(prod_mismatch.monthly_consumption["cost_total"])
+        finally:
+            ha_dt._now_override = orig_now
+
+        # 3. FVE + outages + selhání MEPAS auth nesmí předem posunout last_successful_update
+        hass_fve = _FakeHass(_FakeRecorder(), currency="CZK")
+        fve_auth_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass_fve,
+            _FakeApiClient([]),
+            ean=ean,
+            uid="u-fve-auth",
+            partner="001",
+            anlage="002",
+            om_type="V",
+            enable_outages=True,
+            enable_pnd=True,
+            defer_initial_pnd_sync=False,
+        )
+
+        async def _raise_mepas_auth(*_a, **_kw):
+            raise self.cez_api.CezInvalidCredentialsError("bad pw")
+
+        fve_auth_coord._async_update_pnd_statistics = _raise_mepas_auth  # type: ignore[method-assign]
+        with self.assertRaises(self.cez_coord.ConfigEntryAuthFailed):
+            await fve_auth_coord._async_update_data()
+        self.assertIsNone(fve_auth_coord.last_successful_update)
+
+        # 4. _supply_point_label zvládne adresa=None bez AttributeError
+        cf = self.cez_flow.CezDistribuceConfigFlow()
+        cf.hass = hass_fve
+        lbl = cf._supply_point_label({"ean": ean, "adresa": None, "typ": "S"}, False)
+        self.assertIn(ean, lbl)
+
+        # 5. pnd_state Store zahodí stará PND ID při změně partnera po reconfigure
+        hass_store = _FakeHass(_FakeRecorder(), currency="CZK")
+        hass_store.store_backing = {}
+        c1 = self.cez_coord.CezDistribuceCoordinator(
+            hass_store, _FakeApiClient([]), ean=ean, uid="u1", partner="PARTNER_OLD"
+        )
+        c1._pnd_device_set_id = 111
+        c1._pnd_electrometer_id = "ELM-OLD"
+        await c1._pnd_store.async_save(c1._build_pnd_state_payload())
+
+        c2 = self.cez_coord.CezDistribuceCoordinator(
+            hass_store, _FakeApiClient([]), ean=ean, uid="u1", partner="PARTNER_NEW"
+        )
+        await c2._async_load_pnd_state()
+        self.assertIsNone(c2._pnd_device_set_id)
+        self.assertIsNone(c2._pnd_electrometer_id)
+
+        c3 = self.cez_coord.CezDistribuceCoordinator(
+            hass_store, _FakeApiClient([]), ean=ean, uid="u1", partner="PARTNER_OLD"
+        )
+        await c3._async_load_pnd_state()
+        self.assertEqual(c3._pnd_device_set_id, 111)
+        self.assertEqual(c3._pnd_electrometer_id, "ELM-OLD")
+
+        # 6. api.py: _InvalidJsonResponse rozpozná <!doctype html> a login() vynuluje starý _api_token
+        inv = self.cez_api._InvalidJsonResponse(
+            "https://dip.cezdistribuce.cz/irj/portal/x",
+            200,
+            "text/plain",
+            "<!DOCTYPE html><html></html>",
+        )
+        self.assertTrue(inv.looks_like_portal_html)
+
+        tok_client = self.cez_api.CezDistribuceApiClient("u@e.cz", "pw")
+        tok_client._api_token = "stale-token"
+
+        class _FailGetSession:
+            closed = False
+
+            def get(self, *_a, **_kw):
+                raise TimeoutError("boom")
+
+            async def close(self) -> None:
+                self.closed = True
+
+        tok_client._auth_session = _FailGetSession()  # type: ignore[assignment]
+        with self.assertRaises(TimeoutError):
+            await tok_client.login()
+        self.assertIsNone(tok_client._api_token)
 
 
 if __name__ == "__main__":

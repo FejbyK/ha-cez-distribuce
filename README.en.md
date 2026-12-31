@@ -155,7 +155,7 @@ data:
 |-------------------------------------------------------------------------------|---------------|------------------------------------------------------------------------|
 | `sensor.spotreba_vt` / `sensor.spotreba_nt` / `sensor.celkova_spotreba`       | kWh           | Latest meter reading from the portal                                   |
 | `sensor.odhadovany_stav_elektromeru` (`_vt`, `_nt`)                           | kWh           | Last reading + hourly consumption since the reading date               |
-| `sensor.aktualni_cena`                                                        | CZK/kWh       | Current price based on HDO state *(VT price for single-tariff meters)* |
+| `sensor.aktualni_cena`                                                        | HA currency/kWh | Current price based on HDO state *(VT price for single-tariff meters)* |
 | `sensor.stav_hdo` / `sensor.spinani_hdo_dnes`                                 | State / count | Current tariff (**VT** / **NT**) and today's NT blocks in attributes   |
 | `binary_sensor.nizky_tarif` / `binary_sensor.vysoky_tarif`                    | Binary        | Active low tariff (NT) and inverted high tariff (VT) indicator         |
 | `sensor.vysoky_tarif_start` / `_konec`, `sensor.nizky_tarif_start` / `_konec` | Time          | Start and end of the current / next VT and NT block                    |

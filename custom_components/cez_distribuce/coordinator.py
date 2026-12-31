@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -16,15 +17,23 @@ from homeassistant.components.recorder.statistics import (
 )
 
 try:
-    from homeassistant.components.recorder.statistics import StatisticMeanType
-except ImportError:  # starší HA bez StatisticMeanType - has_mean/has_sum stačí
-    StatisticMeanType = None  # type: ignore[assignment,misc]
+    from homeassistant.components.recorder.models import StatisticMeanType
+except ImportError:
+    try:
+        from homeassistant.components.recorder.statistics import StatisticMeanType
+    except ImportError:  # unit testy bez plného HA
+        StatisticMeanType = None  # type: ignore[assignment,misc]
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
+
+try:
+    from homeassistant.helpers import issue_registry as ir
+except ImportError:  # unit testy bez plného HA
+    ir = None  # type: ignore[assignment]
 
 try:
     from homeassistant.components import persistent_notification
@@ -242,33 +251,67 @@ def _sanitize_pnd_error(err: Exception, ean: str, partner: str) -> str:
     return text
 
 
-async def async_remove_storage_for_ean(hass: HomeAssistant, ean: str) -> None:
+def currency_mismatch_notification_id(
+    ean: str, entry_id: str | None = None
+) -> str:
+    """Vrátí ID oznámení o neshodě měny bez vystavení surového EAN."""
+    if entry_id:
+        return f"{DOMAIN}_currency_mismatch_{entry_id}"
+    digest = hashlib.sha256(str(ean or "").encode("utf-8")).hexdigest()[:12]
+    return f"{DOMAIN}_currency_mismatch_{digest}"
+
+
+def _default_local_tz() -> Any:
+    """Vrátí lokální časovou zónu Home Assistantu bezpečně pro práci s DST."""
+    if hasattr(dt_util, "get_default_time_zone"):
+        return dt_util.get_default_time_zone()
+    return getattr(dt_util, "DEFAULT_TIME_ZONE", dt_util.now().tzinfo)
+
+
+async def async_remove_storage_for_ean(
+    hass: HomeAssistant, ean: str, *, entry_id: str | None = None
+) -> None:
     """Odstraní všechna lokální Store úložiště a oznámení pro daný EAN."""
-    for version, suffix in (
-        (HDO_HISTORY_STORAGE_VERSION, "hdo_history"),
-        (PND_STATE_STORAGE_VERSION, "pnd_state"),
-        (PORTAL_CACHE_STORAGE_VERSION, "portal_cache"),
-    ):
-        key = f"{DOMAIN}.{suffix}.{ean}"
-        try:
-            await Store(hass, version, key).async_remove()
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.debug(
-                "Odstranění úložiště %s.%s.%s selhalo (%s).",
-                DOMAIN,
-                suffix,
-                mask_ean(ean),
-                err,
-            )
-    if persistent_notification is not None and hasattr(
-        persistent_notification, "async_dismiss"
-    ):
-        try:
-            persistent_notification.async_dismiss(
-                hass, f"{DOMAIN}_currency_mismatch_{ean}"
-            )
-        except Exception:  # noqa: BLE001
-            pass
+    if ean:
+        for version, suffix in (
+            (HDO_HISTORY_STORAGE_VERSION, "hdo_history"),
+            (PND_STATE_STORAGE_VERSION, "pnd_state"),
+            (PORTAL_CACHE_STORAGE_VERSION, "portal_cache"),
+        ):
+            key = f"{DOMAIN}.{suffix}.{ean}"
+            try:
+                await Store(hass, version, key).async_remove()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug(
+                    "Odstranění úložiště %s.%s.%s selhalo (%s).",
+                    DOMAIN,
+                    suffix,
+                    mask_ean(ean),
+                    err,
+                )
+    notif_ids: list[str] = []
+    if entry_id:
+        notif_ids.append(currency_mismatch_notification_id(ean, entry_id))
+    if ean:
+        hashed_id = currency_mismatch_notification_id(ean, None)
+        if hashed_id not in notif_ids:
+            notif_ids.append(hashed_id)
+        legacy_id = f"{DOMAIN}_currency_mismatch_{ean}"
+        if legacy_id not in notif_ids:
+            notif_ids.append(legacy_id)
+    for notif_id in notif_ids:
+        if ir is not None and hasattr(ir, "async_delete_issue"):
+            try:
+                ir.async_delete_issue(hass, DOMAIN, notif_id)
+            except Exception:  # noqa: BLE001
+                pass
+        if persistent_notification is not None and hasattr(
+            persistent_notification, "async_dismiss"
+        ):
+            try:
+                persistent_notification.async_dismiss(hass, notif_id)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -343,6 +386,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.cache_miss_reason: str | None = None
         self._defer_initial_pnd_sync = defer_initial_pnd_sync
         self._pnd_lock = asyncio.Lock()
+        self._background_tasks: set[Any] = set()
+        self._last_pnd_sync_ok = False
         # Uloží nově dohledané UID do config entry (issue #43) - viz
         # _async_fetch_readings.
         self._on_uid_changed = on_uid_changed
@@ -359,6 +404,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._pnd_electrometer_id: str | int | None = pnd_electrometer_id
         self.pnd_data_source: str | None = None
         self._pnd_portal_production_assembly: int | None = None
+        self._mepas_403_fallback_logged = False
 
         # Kdy se naposledy podařilo stáhnout úplně všechna data (bez fallbacku
         # na poslední známá data). Entity vypadají "živě" i při rozbitém
@@ -431,13 +477,15 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             **coord_kwargs,
         )
         self._currency_mismatch: str | None = None
+        self._last_logged_currency_mismatch: tuple[str, str] | None = None
         self._sync_currency_guard()
 
     def _sync_currency_guard(self) -> None:
         """Ověří shodu měny cenového kalendáře s měnou Home Assistantu.
 
         Při změně měny HA (např. CZK -> EUR) pozastaví zápis nákladových
-        statistik a zobrazí oznámení, aby se nesmíchaly různé měny v jedné
+        statistik a vytvoří lokalizovaný Repair issue (s fallbackem na
+        persistent_notification), aby se nesmíchaly různé měny v jedné
         kumulativní sumě.
         """
         current_currency = self._currency()
@@ -447,39 +495,78 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             else None
         )
         self._currency_mismatch = mismatch
-        notif_id = f"{DOMAIN}_currency_mismatch_{self._ean}"
+        entry_id = getattr(getattr(self, "config_entry", None), "entry_id", None)
+        notif_id = currency_mismatch_notification_id(self._ean, entry_id)
         if mismatch is not None:
-            _LOGGER.error(
-                "Zápis nákladových statistik pro EAN %s pozastaven: cenový kalendář "
-                "používá měnu %s, ale Home Assistant má nastaveno %s. Otevřete "
-                "Konfigurovat a uložte aktuální ceny.",
-                mask_ean(self._ean),
-                mismatch,
-                current_currency,
-            )
-            if persistent_notification is not None and hasattr(
-                persistent_notification, "async_create"
+            mismatch_key = (mismatch, current_currency)
+            if self._last_logged_currency_mismatch != mismatch_key:
+                self._last_logged_currency_mismatch = mismatch_key
+                _LOGGER.error(
+                    "Cost statistics paused for EAN %s: price schedule uses %s, "
+                    "but Home Assistant is configured for %s. Open Configure and "
+                    "save current prices.",
+                    mask_ean(self._ean),
+                    mismatch,
+                    current_currency,
+                )
+            issue_created = False
+            if (
+                ir is not None
+                and hasattr(ir, "async_create_issue")
+                and hasattr(ir, "IssueSeverity")
+            ):
+                try:
+                    ir.async_create_issue(
+                        self.hass,
+                        DOMAIN,
+                        notif_id,
+                        is_fixable=False,
+                        is_persistent=False,
+                        severity=ir.IssueSeverity.WARNING,
+                        translation_key="currency_mismatch",
+                        translation_placeholders={
+                            "ean_masked": mask_ean(self._ean),
+                            "stored_currency": mismatch,
+                            "ha_currency": current_currency,
+                        },
+                    )
+                    issue_created = True
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug(
+                        "Vytvoření Repair issue o neshodě měny selhalo.", exc_info=True
+                    )
+            if (
+                not issue_created
+                and persistent_notification is not None
+                and hasattr(persistent_notification, "async_create")
             ):
                 try:
                     persistent_notification.async_create(
                         self.hass,
-                        f"Výpočet nákladů ČEZ Distribuce ({mask_ean(self._ean)}) byl "
-                        f"pozastaven, protože cenový kalendář obsahuje měnu {mismatch}, "
-                        f"zatímco Home Assistant používá {current_currency}. Otevřete "
-                        "Nastavení → Zařízení a služby → ČEZ Distribuce → Konfigurovat "
-                        "a uložte ceny v nové měně.",
-                        title="ČEZ Distribuce: neshoda měny cenového kalendáře",
+                        f"Cost statistics for ČEZ Distribuce ({mask_ean(self._ean)}) "
+                        f"are paused because the saved price schedule uses {mismatch} "
+                        f"while Home Assistant uses {current_currency}. Open "
+                        "Settings → Devices & services → ČEZ Distribuce → Configure "
+                        "and save prices in the current currency.",
+                        title="ČEZ Distribuce: price schedule currency mismatch",
                         notification_id=notif_id,
                     )
                 except Exception:  # noqa: BLE001
                     _LOGGER.debug("Vytvoření oznámení o neshodě měny selhalo.", exc_info=True)
-        elif persistent_notification is not None and hasattr(
-            persistent_notification, "async_dismiss"
-        ):
-            try:
-                persistent_notification.async_dismiss(self.hass, notif_id)
-            except Exception:  # noqa: BLE001
-                pass
+        else:
+            self._last_logged_currency_mismatch = None
+            if ir is not None and hasattr(ir, "async_delete_issue"):
+                try:
+                    ir.async_delete_issue(self.hass, DOMAIN, notif_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            if persistent_notification is not None and hasattr(
+                persistent_notification, "async_dismiss"
+            ):
+                try:
+                    persistent_notification.async_dismiss(self.hass, notif_id)
+                except Exception:  # noqa: BLE001
+                    pass
 
     @property
     def price_schedule(self) -> list[dict[str, Any]]:
@@ -559,10 +646,94 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return self._enable_outages
         return self._enable_readings or self._enable_hdo or self._enable_outages
 
-    def trigger_reauth(self) -> None:
-        """Spustí re-autorizaci config entry, pokud byl předán callback."""
+    @property
+    def needs_portal_auth(self) -> bool:
+        """True, pokud je zapnutá funkce vyžadující přihlášenou session na DIP portálu.
+
+        Plánované odstávky (`get_outages`) používají anonymní endpoint, takže
+        výrobní OM (FVE) ani spotřební OM se samotnými odstávkami nepotřebují
+        přihlášení k DIP portálu.
+        """
+        if self._is_production:
+            return False
+        return self._enable_readings or self._enable_hdo
+
+    def trigger_reauth(self, entry: Any = None) -> None:
+        """Spustí re-autorizaci config entry, pokud je k dispozici callback nebo entry."""
         if callable(self._on_auth_failed):
             self._on_auth_failed()
+            return
+        target_entry = entry if entry is not None else getattr(self, "config_entry", None)
+        start_reauth = (
+            getattr(target_entry, "async_start_reauth", None)
+            if target_entry is not None
+            else None
+        )
+        if callable(start_reauth):
+            start_reauth(self.hass)
+
+    async def async_handle_auth_failed(
+        self, err: Exception, *, entry: Any = None
+    ) -> None:
+        """Zastaví další periodické dotazování, označí chybu a spustí reauth.
+
+        Používá se v místech mimo `_async_update_data` (úvodní background sync,
+        doplnění metadat, služba), aby koordinátor přestal každou hodinu
+        odesílat neplatné heslo a entity neukazovaly zastaralou cache jako živou.
+        """
+        auth_err = (
+            err
+            if isinstance(err, ConfigEntryAuthFailed)
+            else ConfigEntryAuthFailed(str(err))
+        )
+        self.update_interval = None
+        shutdown = getattr(self, "async_shutdown", None)
+        if callable(shutdown):
+            await shutdown()
+        set_err = getattr(self, "async_set_update_error", None)
+        if callable(set_err):
+            set_err(auth_err)
+        else:
+            self.last_update_success = False
+        self.trigger_reauth(entry=entry)
+
+    def track_background_task(self, task: Any) -> None:
+        """Sleduje úlohu na pozadí pro čisté zrušení a vyčkání při unloadu."""
+        self._background_tasks.add(task)
+        add_done = getattr(task, "add_done_callback", None)
+        if callable(add_done):
+            add_done(self._background_tasks.discard)
+
+    async def async_cancel_background_tasks(self) -> None:
+        """Zruší všechny běžící úlohy na pozadí a počká na jejich ukončení."""
+        pending = [
+            task
+            for task in list(self._background_tasks)
+            if not (callable(getattr(task, "done", None)) and task.done())
+        ]
+        for task in pending:
+            cancel = getattr(task, "cancel", None)
+            if callable(cancel):
+                cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._background_tasks.clear()
+
+    async def async_close_client(self) -> None:
+        """Bezpečně zavře HTTP sessions API klienta."""
+        close = getattr(self._client, "async_close", None)
+        if callable(close):
+            await close()
+
+    def _get_recorder(self) -> Any:
+        """Vrátí instanci HA Recorderu, nebo None pokud komponenta recorder není načtena."""
+        components = getattr(getattr(self.hass, "config", None), "components", None)
+        if components is not None and "recorder" not in components:
+            return None
+        try:
+            return get_instance(self.hass)
+        except KeyError:
+            return None
 
     def set_partner_and_anlage(self, partner: str, anlage: str) -> None:
         """Aktualizuje metadata potřebná pro hodinová data."""
@@ -571,6 +742,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Stáhne všechna potřebná data z ČEZ API."""
+        self._sync_currency_guard()
         previous_data = self.data or {}
         merged_data: dict[str, Any] = dict(previous_data)
         all_fresh = True
@@ -643,10 +815,6 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not merged_data:
                 raise UpdateFailed("ČEZ nevrátil žádná data.")
 
-        if all_fresh:
-            self.last_successful_update = dt_util.utcnow()
-        self._schedule_save_portal_cache(merged_data)
-
         if not self._is_production and self._enable_hdo:
             try:
                 await self._async_update_hdo_history(merged_data.get(DATA_SIGNALS))
@@ -661,7 +829,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # fungovat i kdyby se recorder API mezi verzemi HA změnilo, nebo
         # kdyby MEPAS přihlášení zrovna selhalo). Tahle část je nezávislá
         # na 'all_fresh' výše - last_successful_update sleduje portálová
-        # data, last_pnd_timestamp jen čerstvost hodinové spotřeby.
+        # data, nebo při vypnutých portálových dotazech / FVE výsledek PND syncu.
+        ran_pnd_sync = False
         if self._enable_pnd and self._partner and self._anlage:
             if self._defer_initial_pnd_sync:
                 # Při startu HA neblokujeme setup síťovým MEPAS přihlášením ani
@@ -669,6 +838,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # vytvoření platforem.
                 self._defer_initial_pnd_sync = False
             else:
+                ran_pnd_sync = True
                 await self._async_run_pnd_sync(merged_data)
         elif self._enable_pnd:
             _LOGGER.debug(
@@ -676,6 +846,13 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "v config entry (stará instalace před touto funkcí, nebo "
                 "odběratel bez chytrého elektroměru)."
             )
+
+        if fetch_tasks and all_fresh:
+            if self.needs_portal_auth or not ran_pnd_sync or self._last_pnd_sync_ok:
+                self.last_successful_update = dt_util.utcnow()
+        elif not fetch_tasks and ran_pnd_sync and self._last_pnd_sync_ok:
+            self.last_successful_update = dt_util.utcnow()
+        self._schedule_save_portal_cache(merged_data)
 
         return merged_data
 
@@ -806,8 +983,9 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             stored = await self._portal_cache_store.async_load()
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("Načtení cache portálových dat selhalo (%s).", err)
-            self.cache_miss_reason = f"chyba načtení: {err}"
+            sanitized = _sanitize_pnd_error(err, self._ean, self._partner)
+            _LOGGER.debug("Načtení cache portálových dat selhalo (%s).", sanitized)
+            self.cache_miss_reason = f"chyba načtení: {sanitized}"
             return False
         if not isinstance(stored, dict):
             self.cache_miss_reason = "není uložená"
@@ -860,14 +1038,22 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._last_gap_scan = _parse_utc_iso(stored.get("last_gap_scan"))
         if self.pnd_first_timestamp is None:
             self.pnd_first_timestamp = _parse_utc_iso(stored.get("first_timestamp"))
-        if self._pnd_device_set_id is None and stored.get("pnd_device_set_id") is not None:
-            self._pnd_device_set_id = stored["pnd_device_set_id"]
-        if self._pnd_electrometer_id is None and stored.get("pnd_electrometer_id") is not None:
-            self._pnd_electrometer_id = stored["pnd_electrometer_id"]
+        stored_partner = stored.get("partner")
+        partner_matches = (
+            not stored_partner
+            or not self._partner
+            or str(stored_partner) == str(self._partner)
+        )
+        if partner_matches:
+            if self._pnd_device_set_id is None and stored.get("pnd_device_set_id") is not None:
+                self._pnd_device_set_id = stored["pnd_device_set_id"]
+            if self._pnd_electrometer_id is None and stored.get("pnd_electrometer_id") is not None:
+                self._pnd_electrometer_id = stored["pnd_electrometer_id"]
 
     def _build_pnd_state_payload(self) -> dict[str, Any]:
         """Sestaví JSON payload pro uložení stavu PND synchronizace."""
         return {
+            "partner": self._partner or None,
             "last_pnd_fetch": (
                 self._last_pnd_fetch.isoformat() if self._last_pnd_fetch else None
             ),
@@ -897,8 +1083,10 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Rychle naplní PND senzory z lokálního Recorderu bez volání MEPAS."""
         await self._async_load_pnd_state()
         statistic_id = self._statistic_id()
+        recorder = self._get_recorder()
+        if recorder is None:
+            return
         try:
-            recorder = get_instance(self.hass)
             last_stats = await recorder.async_add_executor_job(
                 get_last_statistics, self.hass, 1, statistic_id, True, {"start", "sum"}
             )
@@ -952,12 +1140,14 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     ) -> bool:
         """Stáhne PND data z MEPAS, zapíše statistiky a aktualizuje odvozené senzory."""
         updated = False
+        self._last_pnd_sync_ok = False
         async with self._pnd_lock:
             try:
                 updated = await self._async_update_pnd_statistics(data.get(DATA_SIGNALS))
             except CezInvalidCredentialsError as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
             except Exception:  # noqa: BLE001
+                self._last_pnd_sync_ok = False
                 _LOGGER.exception(
                     "Import hodinové spotřeby (pnd/data) selhal "
                     "(ostatní senzory tím nejsou dotčeny)."
@@ -988,10 +1178,17 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.async_set_updated_data(self.data)
 
             status_before = self.pnd_status_info
+            last_success_before = self.last_successful_update
             updated = await self._async_run_pnd_sync(
                 data, skip_derived_if_unchanged=True
             )
-            if (updated or self.pnd_status_info is not status_before) and self.data is not None:
+            if not self.needs_portal_fetch and self._last_pnd_sync_ok:
+                self.last_successful_update = dt_util.utcnow()
+            if (
+                updated
+                or self.pnd_status_info is not status_before
+                or self.last_successful_update != last_success_before
+            ) and self.data is not None:
                 self.async_set_updated_data(self.data)
             await self.async_save_portal_cache_now(data)
         except asyncio.CancelledError:
@@ -1000,8 +1197,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning(
                 "Přihlášení k MEPAS/PND selhalo (%s); spouštím re-autorizaci.", err
             )
-            if callable(self._on_auth_failed):
-                self._on_auth_failed()
+            await self.async_handle_auth_failed(err)
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Úvodní synchronizace hodinových dat na pozadí selhala.")
 
@@ -1130,23 +1326,16 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         unit_of_measurement: str | None,
         unit_class: str | None,
     ) -> dict[str, Any]:
-        metadata: dict[str, Any] = {
-            "has_mean": False,
+        return {
             "has_sum": True,
+            "mean_type": StatisticMeanType.NONE if StatisticMeanType is not None else 0,
             "name": stat_name,
             "source": DOMAIN,
             "statistic_id": statistic_id,
             "unit_of_measurement": unit_of_measurement,
-            # Vyžadováno novějšími verzemi HA (recorder od podzimu 2025 bez
-            # tohohle pole import statistik odmítá). Pro měnu je None.
+            # Vyžadováno v HA 2026.11+ (pro měnu je None).
             "unit_class": unit_class,
         }
-        if StatisticMeanType is not None:
-            # Nahrazuje deprecated has_mean bool - HA 2026.11+ ho bude
-            # vyžadovat povinně, se starším has_mean ale zatím funguje
-            # obojí zároveň.
-            metadata["mean_type"] = StatisticMeanType.NONE
-        return metadata
 
     async def _async_get_last_statistics_batch(
         self,
@@ -1462,7 +1651,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             primary_assembly,
                             local_start,
                             local_end,
-                            err,
+                            _sanitize_pnd_error(err, self._ean, self._partner),
                         )
                     if (
                         self._pnd_portal_production_assembly is None
@@ -1487,7 +1676,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 PND_PORTAL_ASSEMBLY_PRODUCTION_ALT,
                                 local_start,
                                 local_end,
-                                err,
+                                _sanitize_pnd_error(err, self._ean, self._partner),
                             )
                         if alt_entries:
                             self._pnd_portal_production_assembly = (
@@ -1521,7 +1710,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     mask_ean(self._ean),
                     local_start,
                     local_end,
-                    err,
+                    _sanitize_pnd_error(err, self._ean, self._partner),
                 )
             chunk_start = chunk_end
 
@@ -1540,8 +1729,14 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._latest_pnd_batch = {}
         await self._async_load_pnd_state()
         statistic_id = self._statistic_id()
-        recorder = get_instance(self.hass)
-        now = datetime.now(timezone.utc)
+        recorder = self._get_recorder()
+        if recorder is None:
+            _LOGGER.debug(
+                "Recorder není načtený - přeskakuji import hodinových statistik pro %s.",
+                mask_ean(self._ean),
+            )
+            return False
+        now = dt_util.utcnow()
 
         # Zjistíme, zda máme k dispozici plán HDO (nebo jde o jednotarifní OM
         # bez HDO) a zda už v databázi existují tarifní a nákladové statistiky.
@@ -1662,6 +1857,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.last_pnd_timestamp.isoformat(),
                     self._last_pnd_fetch.isoformat(),
                 )
+                self._last_pnd_sync_ok = True
                 return False
             # Vždy se ohlédneme aspoň PND_TRAILING_SAFETY_DAYS zpátky, ne
             # jen od posledního naimportovaného bodu dál - ČEZ občas
@@ -1746,7 +1942,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 used_assembly_code,
                 chunk_start,
                 chunk_end,
-                err,
+                _sanitize_pnd_error(err, self._ean, self._partner),
             )
 
         raw_points, unit = await fetch_pnd_chunked(
@@ -1819,12 +2015,18 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             and mepas_forbidden
             and callable(getattr(self._client, "get_pnd_portal_profile", None))
         ):
-            _LOGGER.warning(
+            log_fn = (
+                _LOGGER.debug
+                if self._mepas_403_fallback_logged
+                else _LOGGER.warning
+            )
+            log_fn(
                 "MEPAS pnd/data odmítl přístup HTTP 403 pro %s (%s) - "
                 "zkouším záložní stažení přes webový PND portál (pnd.cezdistribuce.cz).",
                 mask_ean(self._ean),
-                chunk_errors[-1],
+                _sanitize_pnd_error(chunk_errors[-1], self._ean, self._partner),
             )
+            self._mepas_403_fallback_logged = True
             try:
                 portal_points, portal_unit = await self._async_fetch_pnd_portal_chunked(
                     fetch_start, fetch_end
@@ -1836,7 +2038,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "Záložní stažení přes webový PND portál pro %s selhalo (%s); "
                     "ostatní senzory zůstávají funkční.",
                     mask_ean(self._ean),
-                    err,
+                    _sanitize_pnd_error(err, self._ean, self._partner),
                 )
                 portal_points, portal_unit = [], None
             if portal_points:
@@ -1856,6 +2058,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # se tedy tenhle cyklus nevytvoří/neaktualizuje vůbec (viz
                 # issue #24 - "Nemam eventu"). Bez tohoto varování to bylo
                 # vidět jen v DEBUG logu, takže si toho uživatel běžně nevšiml.
+                self._last_pnd_sync_ok = False
                 _LOGGER.warning(
                     "Import hodinových dat (ean=%s, "
                     "assemblyCode=%s, %s) selhal pro všech %d stažených "
@@ -1869,6 +2072,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     _mask_stat_id(statistic_id, self._ean),
                     _sanitize_pnd_error(chunk_errors[-1], self._ean, self._partner),
                 )
+                return False
+            self._last_pnd_sync_ok = True
             return False
 
         # Bezpečnostní pojistka (issue #24): krok dat odvozujeme přímo
@@ -1922,6 +2127,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 mask_ean(self._ean),
             )
         if not hourly_buckets:
+            self._last_pnd_sync_ok = True
             return False
 
         newest_hour_start = max(hourly_buckets)
@@ -1987,6 +2193,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._latest_pnd_batch[STATISTIC_PRODUCTION] = {
                 ts: round(max(float(val), 0.0), 4) for ts, val in hourly_buckets.items()
             }
+            self._last_pnd_sync_ok = True
             if not self.can_write_costs:
                 return True
 
@@ -2031,6 +2238,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._latest_pnd_batch[STATISTIC_CONSUMPTION] = {
             ts: round(max(float(val), 0.0), 4) for ts, val in hourly_buckets.items()
         }
+        self._last_pnd_sync_ok = True
 
         if not can_split_tariffs:
             _LOGGER.debug(
@@ -2216,11 +2424,20 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "reason": "pnd_disabled",
                 "dry_run": dry_run,
             }
+        recorder = self._get_recorder()
+        if recorder is None:
+            return {
+                "ean": masked,
+                "status": "skipped",
+                "reason": "recorder_unavailable",
+                "dry_run": dry_run,
+            }
 
         async with self._pnd_lock:
-            now = datetime.now(timezone.utc)
+            self._sync_currency_guard()
+            now = dt_util.utcnow()
             if start_date is not None and end_date is not None:
-                local_tz = dt_util.now().tzinfo
+                local_tz = _default_local_tz()
                 start_local = datetime(
                     start_date.year, start_date.month, start_date.day, 0, 0, 0, tzinfo=local_tz
                 )
@@ -2272,7 +2489,6 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "status": "skipped",
                             "reason": f"currency_mismatch:{self._currency_mismatch}",
                         }
-                    recorder = get_instance(self.hass)
                     prod_stat_id = self.statistic_id_for(STATISTIC_PRODUCTION)
                     prod_cost_id = self.statistic_id_for(STATISTIC_PRODUCTION_COST)
                     prefetch_start = start_utc - timedelta(hours=1)
@@ -2331,7 +2547,6 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return summary
 
                 if dry_run:
-                    recorder = get_instance(self.hass)
                     prod_stat_id = self.statistic_id_for(STATISTIC_PRODUCTION)
                     existing = await self._async_read_stat_rows(
                         recorder, prod_stat_id, start_utc, end_utc
@@ -2361,7 +2576,11 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 prod_batch = _filter_batch(STATISTIC_PRODUCTION)
                 prod_summary: dict[str, Any] = {
                     **base_summary,
-                    "status": "completed",
+                    "status": (
+                        "completed"
+                        if (self._last_pnd_sync_ok or prod_batch)
+                        else "failed"
+                    ),
                     "hours": len(prod_batch),
                     "production_kwh": round(sum(prod_batch.values()), 3),
                 }
@@ -2381,7 +2600,6 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "status": "skipped",
                         "reason": f"currency_mismatch:{self._currency_mismatch}",
                     }
-                recorder = get_instance(self.hass)
                 vt_stat_id = self.statistic_id_for(STATISTIC_CONSUMPTION_VT)
                 nt_stat_id = self.statistic_id_for(STATISTIC_CONSUMPTION_NT)
                 cost_vt_id = self.statistic_id_for(STATISTIC_COST_VT)
@@ -2475,7 +2693,6 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 }
             else:
                 if dry_run:
-                    recorder = get_instance(self.hass)
                     existing = await self._async_read_stat_rows(
                         recorder, self._statistic_id(), start_utc, end_utc
                     )
@@ -2502,7 +2719,11 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 cons_batch = _filter_batch(STATISTIC_CONSUMPTION)
                 summary = {
                     **base_summary,
-                    "status": "completed",
+                    "status": (
+                        "completed"
+                        if (self._last_pnd_sync_ok or cons_batch)
+                        else "failed"
+                    ),
                     "hours": len(cons_batch),
                     "total_kwh": round(sum(cons_batch.values()), 3),
                 }
@@ -2653,7 +2874,10 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             statistic_id = self._statistic_id()
             vt_stat_id = self.statistic_id_for(STATISTIC_CONSUMPTION_VT)
             nt_stat_id = self.statistic_id_for(STATISTIC_CONSUMPTION_NT)
-            recorder = get_instance(self.hass)
+            recorder = self._get_recorder()
+            if recorder is None:
+                self.meter_estimate = None
+                return
             rows_by_id = await recorder.async_add_executor_job(
                 statistics_during_period,
                 self.hass,
@@ -2693,7 +2917,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.debug(
                     "Odhad stavu elektroměru: statistika %s nezačíná v okamžiku "
                     "odečtu (%s) - nelze dopočítat.",
-                    statistic_id,
+                    _mask_stat_id(statistic_id, self._ean),
                     base_time.isoformat(),
                 )
                 self.meter_estimate = None
@@ -2782,7 +3006,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             stat_ids_by_key: dict[str, str] = {
                 STATISTIC_PRODUCTION: self.statistic_id_for(STATISTIC_PRODUCTION),
             }
-            if self._enable_costs:
+            if self.can_write_costs:
                 stat_ids_by_key[STATISTIC_PRODUCTION_COST] = self.statistic_id_for(
                     STATISTIC_PRODUCTION_COST
                 )
@@ -2791,14 +3015,25 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 STATISTIC_CONSUMPTION: self.statistic_id_for(STATISTIC_CONSUMPTION),
                 STATISTIC_CONSUMPTION_VT: self.statistic_id_for(STATISTIC_CONSUMPTION_VT),
                 STATISTIC_CONSUMPTION_NT: self.statistic_id_for(STATISTIC_CONSUMPTION_NT),
-                STATISTIC_COST_TOTAL: self.statistic_id_for(STATISTIC_COST_TOTAL),
-                STATISTIC_COST_VT: self.statistic_id_for(STATISTIC_COST_VT),
-                STATISTIC_COST_NT: self.statistic_id_for(STATISTIC_COST_NT),
             }
+            if self.can_write_costs:
+                stat_ids_by_key[STATISTIC_COST_TOTAL] = self.statistic_id_for(
+                    STATISTIC_COST_TOTAL
+                )
+                stat_ids_by_key[STATISTIC_COST_VT] = self.statistic_id_for(
+                    STATISTIC_COST_VT
+                )
+                stat_ids_by_key[STATISTIC_COST_NT] = self.statistic_id_for(
+                    STATISTIC_COST_NT
+                )
         series: dict[str, dict[datetime, float]] = {key: {} for key in stat_ids_by_key}
 
         if prev_month_start_utc < end_utc:
-            recorder = get_instance(self.hass)
+            recorder = self._get_recorder()
+            if recorder is None:
+                self.monthly_consumption = None
+                self.last_day_consumption = None
+                return
             rows_by_id = await recorder.async_add_executor_job(
                 statistics_during_period,
                 self.hass,
@@ -2824,12 +3059,21 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         target[start] = max(float(val), 0.0)
 
         primary_key = STATISTIC_PRODUCTION if self._is_production else STATISTIC_CONSUMPTION
-        lookup = ScheduleLookup(self._hdo_history or {}) if not self._is_production else ScheduleLookup({})
+        lookup = (
+            ScheduleLookup(self._hdo_history or {})
+            if (not self._is_production and self._enable_hdo)
+            else ScheduleLookup({})
+        )
         is_single_tariff = (
             not self._is_production
-            and not self._hdo_signal
-            and isinstance(signals_data, dict)
-            and not (signals_data.get("signals") or [])
+            and (
+                not self._enable_hdo
+                or (
+                    not self._hdo_signal
+                    and isinstance(signals_data, dict)
+                    and not (signals_data.get("signals") or [])
+                )
+            )
         )
         has_tariff_support = (
             not self._is_production
@@ -2865,19 +3109,20 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not allow_empty_zero:
                     return 0, None, None, None, None, None, None
                 if self._is_production:
-                    c_zero = 0.0 if self._enable_costs else None
+                    c_zero = 0.0 if self.can_write_costs else None
                     return 0, 0.0, None, None, c_zero, None, None
                 z = 0.0 if has_tariff_support else None
-                return 0, 0.0, z, z, z, z, z
+                c_zero = 0.0 if (has_tariff_support and self.can_write_costs) else None
+                return 0, 0.0, z, z, c_zero, c_zero, c_zero
 
             total_kwh = round(sum(total_map.values()), 3)
             if self._is_production:
                 cost_total: float | None = None
-                if self._enable_costs:
+                if self.can_write_costs:
                     prod_cost_map = series.get(STATISTIC_PRODUCTION_COST, {})
                     if all(ts in prod_cost_map for ts in total_map):
                         cost_total = round(sum(prod_cost_map[ts] for ts in total_map), 2)
-                    elif self._currency_mismatch is None:
+                    else:
                         comp = calculate_hourly_production_compensation(
                             total_map,
                             self._price_production,
@@ -2889,9 +3134,9 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             vt_map = series[STATISTIC_CONSUMPTION_VT]
             nt_map = series[STATISTIC_CONSUMPTION_NT]
-            cost_vt_map = series[STATISTIC_COST_VT]
-            cost_nt_map = series[STATISTIC_COST_NT]
-            cost_total_map = series[STATISTIC_COST_TOTAL]
+            cost_vt_map = series.get(STATISTIC_COST_VT, {})
+            cost_nt_map = series.get(STATISTIC_COST_NT, {})
+            cost_total_map = series.get(STATISTIC_COST_TOTAL, {})
 
             vt_kwh: float | None = None
             nt_kwh: float | None = None
@@ -2919,36 +3164,36 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             cost_vt: float | None = None
             cost_nt: float | None = None
             cost_total = None
-            if all(
-                ts in cost_vt_map and ts in cost_nt_map and ts in cost_total_map
-                for ts in total_map
-            ):
-                cost_vt = round(sum(cost_vt_map[ts] for ts in total_map), 2)
-                cost_nt = round(sum(cost_nt_map[ts] for ts in total_map), 2)
-                cost_total = round(cost_vt + cost_nt, 2)
-            elif (
-                period_vt_hourly is not None
-                and period_nt_hourly is not None
-                and self._currency_mismatch is None
-            ):
-                c_vt, c_nt, _ = calculate_hourly_costs(
-                    period_vt_hourly,
-                    period_nt_hourly,
-                    self._price_vt,
-                    self._price_nt,
-                    price_schedule=self._price_schedule,
-                    to_local=dt_util.as_local,
-                )
-                cost_vt = round(sum(c_vt.values()), 2)
-                cost_nt = round(sum(c_nt.values()), 2)
-                cost_total = round(cost_vt + cost_nt, 2)
-            elif vt_kwh is not None and nt_kwh is not None and self._currency_mismatch is None:
-                eff_vt, eff_nt, _ = self.effective_prices_for(
-                    dt_util.as_local(period_start_utc).date()
-                )
-                cost_vt = round(vt_kwh * eff_vt, 2)
-                cost_nt = round(nt_kwh * eff_nt, 2)
-                cost_total = round(cost_vt + cost_nt, 2)
+            if self.can_write_costs:
+                if all(
+                    ts in cost_vt_map and ts in cost_nt_map and ts in cost_total_map
+                    for ts in total_map
+                ):
+                    cost_vt = round(sum(cost_vt_map[ts] for ts in total_map), 2)
+                    cost_nt = round(sum(cost_nt_map[ts] for ts in total_map), 2)
+                    cost_total = round(cost_vt + cost_nt, 2)
+                elif (
+                    period_vt_hourly is not None
+                    and period_nt_hourly is not None
+                ):
+                    c_vt, c_nt, _ = calculate_hourly_costs(
+                        period_vt_hourly,
+                        period_nt_hourly,
+                        self._price_vt,
+                        self._price_nt,
+                        price_schedule=self._price_schedule,
+                        to_local=dt_util.as_local,
+                    )
+                    cost_vt = round(sum(c_vt.values()), 2)
+                    cost_nt = round(sum(c_nt.values()), 2)
+                    cost_total = round(cost_vt + cost_nt, 2)
+                elif vt_kwh is not None and nt_kwh is not None:
+                    eff_vt, eff_nt, _ = self.effective_prices_for(
+                        dt_util.as_local(period_start_utc).date()
+                    )
+                    cost_vt = round(vt_kwh * eff_vt, 2)
+                    cost_nt = round(nt_kwh * eff_nt, 2)
+                    cost_total = round(cost_vt + cost_nt, 2)
 
             return hours_count, total_kwh, vt_kwh, nt_kwh, cost_total, cost_vt, cost_nt
 
@@ -2987,7 +3232,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Poslední uzavřený kalendářní den v lokální zóně HA (všechny jeho hodiny
         # jsou <= end_utc). Používá stejný už načtený `series` bez dalšího DB dotazu.
-        local_tz = month_start_local.tzinfo
+        local_tz = _default_local_tz()
         candidate_days = sorted(
             {dt_util.as_local(ts).date() for ts in series[primary_key]},
             reverse=True,
@@ -3220,8 +3465,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.debug(
                 "Nepodařilo se zjistit začátek statistiky %s (%s) - atribut "
                 "'od' u kumulativního součtu zůstane prázdný.",
-                statistic_id,
-                err,
+                _mask_stat_id(statistic_id, self._ean),
+                _sanitize_pnd_error(err, self._ean, self._partner),
             )
             return None
 

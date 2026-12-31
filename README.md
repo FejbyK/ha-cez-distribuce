@@ -152,7 +152,7 @@ data:
 |-------------------------------------------------------------------------------|----------------|------------------------------------------------------------------|
 | `sensor.spotreba_vt` / `sensor.spotreba_nt` / `sensor.celkova_spotreba`       | kWh            | Poslední odečet z portálu                                        |
 | `sensor.odhadovany_stav_elektromeru` (`_vt`, `_nt`)                           | kWh            | Odečet + hodinová spotřeba od data odečtu                        |
-| `sensor.aktualni_cena`                                                        | Kč/kWh         | Aktuální cena podle stavu HDO *(u jednotarifu cena VT)*          |
+| `sensor.aktualni_cena`                                                        | měna HA/kWh    | Aktuální cena podle stavu HDO *(u jednotarifu cena VT)*          |
 | `sensor.stav_hdo` / `sensor.spinani_hdo_dnes`                                 | Stav / počet   | Aktuální tarif (**VT** / **NT**) a dnešní NT bloky v atributech  |
 | `binary_sensor.nizky_tarif` / `binary_sensor.vysoky_tarif`                    | Binární        | Aktivní nízký tarif (NT) a opačný indikátor vysokého tarifu (VT) |
 | `sensor.vysoky_tarif_start` / `_konec`, `sensor.nizky_tarif_start` / `_konec` | Čas            | Začátek a konec aktuálního / nejbližšího VT a NT bloku           |

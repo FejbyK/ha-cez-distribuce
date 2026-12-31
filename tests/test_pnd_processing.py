@@ -427,6 +427,20 @@ class TestPndProcessing(unittest.TestCase):
             )
         self.assertEqual(c_creds.calls, 1)
 
+    def test_parse_pnd_entries_skips_non_finite_values(self) -> None:
+        fetch_start = datetime(2026, 4, 1, 0, 0, tzinfo=timezone.utc)
+        raw = [
+            {"time": "2026-04-01T01:00:00.000Z", "value": "NaN"},
+            {"time": "2026-04-01T02:00:00.000Z", "value": float("inf")},
+            {"time": "2026-04-01T03:00:00.000Z", "value": float("-inf")},
+            {"time": "2026-04-01T04:00:00.000Z", "value": 1.25},
+        ]
+        parsed = pnd.parse_pnd_entries(raw, "kWh", 60, fetch_start)
+        self.assertEqual(
+            parsed,
+            [(datetime(2026, 4, 1, 3, 0, tzinfo=timezone.utc), 1.25)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

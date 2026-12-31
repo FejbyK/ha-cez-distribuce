@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -61,10 +62,26 @@ TO_REDACT: set[str] = {
 }
 
 _EAN_RE = re.compile(r"(?<!\d)\d{18}(?!\d)")
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 
 
 def _mask_eans_in_text(text: str) -> str:
     return _EAN_RE.sub(lambda m: mask_ean(m.group(0)), str(text or ""))
+
+
+def _sanitize_text(text: str, secrets: Iterable[Any]) -> str:
+    """Zamaskuje EAN, e-maily i citlivé řetězce (heslo, partner, adresa, UID...)."""
+    sanitized = _mask_eans_in_text(text)
+    sanitized = _EMAIL_RE.sub("**REDACTED**", sanitized)
+    for raw_secret in secrets:
+        secret = str(raw_secret or "").strip()
+        if len(secret) < 3:
+            continue
+        # Krátká čistě číselná ID (např. 200/403) nesmí přepisovat HTTP kódy v chybách.
+        if secret.isdigit() and len(secret) < 5:
+            continue
+        sanitized = sanitized.replace(secret, "**REDACTED**")
+    return sanitized
 
 
 def _iso(value: Any) -> str | None:
@@ -76,7 +93,9 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
     """Vrátí anonymizovanou diagnostiku pro stažení v UI Home Assistantu."""
-    coordinator = (hass.data.get(DOMAIN) or {}).get(entry.entry_id)
+    coordinator = getattr(entry, "runtime_data", None) or (
+        hass.data.get(DOMAIN) or {}
+    ).get(entry.entry_id)
     raw_ean = str(getattr(entry, "data", {}).get(CONF_EAN, ""))
     masked_ean = mask_ean(raw_ean)
 
@@ -98,6 +117,24 @@ async def async_get_config_entry_diagnostics(
 
     coord_info: dict[str, Any] = {}
     if coordinator is not None:
+        entry_data = getattr(entry, "data", {}) or {}
+        secrets_to_scrub = (
+            entry_data.get(CONF_USERNAME),
+            entry_data.get(CONF_PASSWORD),
+            raw_ean,
+            entry_data.get("uid"),
+            entry_data.get(CONF_PARTNER),
+            entry_data.get(CONF_ANLAGE),
+            entry_data.get(CONF_PORTAL_PARTNER),
+            entry_data.get(CONF_PND_DEVICE_SET_ID),
+            entry_data.get(CONF_PND_ELECTROMETER_ID),
+            getattr(entry, "title", None),
+            getattr(coordinator, "_partner", None),
+            getattr(coordinator, "_anlage", None),
+            getattr(coordinator, "_uid", None),
+            getattr(coordinator, "_pnd_device_set_id", None),
+            getattr(coordinator, "_pnd_electrometer_id", None),
+        )
         hdo_history = getattr(coordinator, "_hdo_history", None) or {}
         hdo_days = sorted(hdo_history.keys()) if isinstance(hdo_history, dict) else []
         pnd_status = (
@@ -106,15 +143,12 @@ async def async_get_config_entry_diagnostics(
             else None
         )
         if isinstance(pnd_status, dict) and isinstance(pnd_status.get("error"), str):
-            sanitized_error = _mask_eans_in_text(pnd_status["error"])
-            for secret_partner in (
-                getattr(entry, "data", {}).get(CONF_PARTNER),
-                getattr(coordinator, "_partner", None),
-            ):
-                partner_str = str(secret_partner or "").strip()
-                if partner_str:
-                    sanitized_error = sanitized_error.replace(partner_str, "**REDACTED**")
-            pnd_status["error"] = sanitized_error
+            pnd_status["error"] = _sanitize_text(pnd_status["error"], secrets_to_scrub)
+        cache_miss = (
+            _sanitize_text(coordinator.cache_miss_reason, secrets_to_scrub)
+            if isinstance(coordinator.cache_miss_reason, str)
+            else coordinator.cache_miss_reason
+        )
         monthly = coordinator.monthly_consumption or {}
         last_day = coordinator.last_day_consumption or {}
         estimate = coordinator.meter_estimate or {}
@@ -137,7 +171,7 @@ async def async_get_config_entry_diagnostics(
             "pnd_first_timestamp": _iso(coordinator.pnd_first_timestamp),
             "last_pnd_fetch": _iso(getattr(coordinator, "_last_pnd_fetch", None)),
             "last_gap_scan": _iso(getattr(coordinator, "_last_gap_scan", None)),
-            "cache_miss_reason": coordinator.cache_miss_reason,
+            "cache_miss_reason": cache_miss,
             "currency": coordinator.currency,
             "currency_mismatch": coordinator.currency_mismatch,
             "price_schedule_periods": len(coordinator.price_schedule),

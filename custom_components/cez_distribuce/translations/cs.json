@@ -21,8 +21,8 @@
         "description": "Bylo nalezeno {signal_count} HDO povelů. Vyberte ten, který odpovídá vašemu tarifu (kód najdete ve smlouvě, na faktuře nebo porovnejte časy nízkého tarifu níže):\n\n{signals_overview}",
         "data": {
           "hdo_signal": "Kód HDO signálu",
-          "price_vt": "Cena VT (Kč/kWh)",
-          "price_nt": "Cena NT (Kč/kWh)",
+          "price_vt": "Cena VT (za kWh)",
+          "price_nt": "Cena NT (za kWh)",
           "enable_hdo": "HDO a tarify",
           "enable_readings": "Odečty elektroměru",
           "enable_outages": "Poruchy a odstávky",
@@ -64,8 +64,8 @@
         "title": "Funkce integrace",
         "description": "Zvolte, které funkce a senzory má integrace pro toto odběrné místo aktivovat. Nastavení lze kdykoliv změnit přes Konfigurovat.",
         "data": {
-          "price_vt": "Cena elektřiny (Kč/kWh)",
-          "price_production": "Cena za dodávku do sítě (Kč/kWh)",
+          "price_vt": "Cena elektřiny (za kWh)",
+          "price_production": "Cena za dodávku do sítě (za kWh)",
           "enable_readings": "Odečty elektroměru",
           "enable_outages": "Poruchy a odstávky",
           "enable_pnd": "Hodinová data a spotřeba (PND)",
@@ -122,7 +122,8 @@
       "supply_point_not_found": "Odběrné místo této integrace není pod tímto účtem vidět v žádném prostředí portálu.",
       "portal_unavailable": "Portál ČEZ Distribuce je dočasně nedostupný (místo dat vrací úvodní stránku, typicky při noční údržbě). Zkuste to prosím znovu za chvíli.",
       "portal_no_data_access": "Přihlášení proběhlo, ale portál ČEZ Distribuce pro tento účet nevrací žádná odběrná místa. Ověřte, že po přihlášení na dip.cezdistribuce.cz v prohlížeči vidíte svá odběrná místa. Samotný účet Můj ČEZ (ČEZ Prodej) nestačí a odběrné místo musí ležet v distribučním území ČEZ Distribuce (ne PREdistribuce ani EG.D).",
-      "no_features_enabled": "Musí zůstat zapnutá alespoň jedna funkce integrace."
+      "no_features_enabled": "Musí zůstat zapnutá alespoň jedna funkce integrace.",
+      "hdo_load_failed": "Nepodařilo se načíst HDO signály z portálu ČEZ. Zkuste to prosím znovu."
     },
     "abort": {
       "already_configured": "Toto odběrné místo (EAN) je již nakonfigurováno.",
@@ -137,9 +138,9 @@
         "description": "Nastavení aktivních funkcí integrace, HDO signálu, cen elektřiny a volitelného data platnosti nového ceníku. Vypnuté funkce přeskočí své dotazy na API a jejich entity i prázdná podzařízení se automaticky odeberou. Po uložení se integrace znovu načte.{signals_overview}{price_schedule_overview}",
         "data": {
           "hdo_signal": "Kód HDO signálu",
-          "price_vt": "Cena VT (Kč/kWh)",
-          "price_nt": "Cena NT (Kč/kWh)",
-          "price_production": "Cena za dodávku do sítě (Kč/kWh)",
+          "price_vt": "Cena VT (za kWh)",
+          "price_nt": "Cena NT (za kWh)",
+          "price_production": "Cena za dodávku do sítě (za kWh)",
           "price_valid_from": "Platnost ceny od (volitelné)",
           "enable_hdo": "HDO a tarify",
           "enable_readings": "Odečty elektroměru",
@@ -184,6 +185,29 @@
     "error": {
       "no_features_enabled": "Musí zůstat zapnutá alespoň jedna funkce integrace.",
       "invalid_price_date": "Zadejte platné datum platnosti ceny ve formátu RRRR-MM-DD."
+    }
+  },
+  "exceptions": {
+    "invalid_date": {
+      "message": "Neplatná hodnota parametru '{field}' (očekáván formát RRRR-MM-DD)."
+    },
+    "missing_date_pair": {
+      "message": "Pro kalendářové období vyplňte oba parametry: start_date i end_date."
+    },
+    "days_with_dates": {
+      "message": "Nelze kombinovat parametr 'days' s parametry 'start_date' / 'end_date'."
+    },
+    "end_before_start": {
+      "message": "Parametr 'end_date' nesmí být dříve než 'start_date'."
+    },
+    "date_range_too_large": {
+      "message": "Rozsah přepočtu nesmí překročit {max_days} dní."
+    }
+  },
+  "issues": {
+    "currency_mismatch": {
+      "title": "ČEZ Distribuce: neshoda měny cenového kalendáře",
+      "description": "Výpočet nákladů pro odběrné místo {ean_masked} byl pozastaven, protože cenový kalendář používá měnu {stored_currency}, zatímco Home Assistant má nastaveno {ha_currency}. Otevřete **Nastavení → Zařízení a služby → ČEZ Distribuce → Konfigurovat** a uložte ceny v měně {ha_currency}."
     }
   },
   "services": {

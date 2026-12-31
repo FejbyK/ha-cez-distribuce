@@ -402,6 +402,8 @@ def parse_pnd_entries(
                 tzinfo=timezone.utc
             )
             raw_value = float(entry["value"])
+            if not math.isfinite(raw_value):
+                continue
             kwh = raw_value * interval_hours if needs_conversion else raw_value
         except (KeyError, ValueError, TypeError):
             continue

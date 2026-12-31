@@ -11,12 +11,20 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfEnergy
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.const import UnitOfEnergy, UnitOfTime
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.entity import DeviceInfo, EntityCategory
+try:
+    from homeassistant.helpers.device_registry import DeviceInfo
+except ImportError:  # unit testy bez plného HA
+    from homeassistant.helpers.entity import DeviceInfo  # type: ignore[no-redef]
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
+try:
+    from homeassistant.helpers.event import async_track_time_change
+except ImportError:  # unit testy bez plného HA
+    async_track_time_change = None  # type: ignore[assignment]
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
@@ -35,7 +43,6 @@ from .const import (
     DEFAULT_PRICE_VT,
     DOMAIN,
     HDO_STATE_NT,
-    HDO_STATE_UNKNOWN,
     HDO_STATE_VT,
     OM_TYPE_CONSUMPTION,
     OM_TYPES_PRODUCTION,
@@ -91,7 +98,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Nastaví senzory z config entry."""
-    coordinator: CezDistribuceCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: CezDistribuceCoordinator = getattr(entry, "runtime_data", None) or hass.data[DOMAIN][entry.entry_id]
     ean = entry.data[CONF_EAN]
     hdo_signal = entry.options.get(
         CONF_HDO_SIGNAL, entry.data.get(CONF_HDO_SIGNAL, "")
@@ -173,7 +180,7 @@ async def async_setup_entry(
             )
         if coordinator.enable_pnd:
             entities.append(CezMonthlyConsumptionSensor(coordinator, entry, ean))
-            if coordinator.enable_hdo:
+            if coordinator.enable_hdo and not is_single_tariff:
                 entities.extend(
                     [
                         CezMonthlyConsumptionSensor(coordinator, entry, ean, HDO_STATE_VT),
@@ -182,7 +189,7 @@ async def async_setup_entry(
                 )
             if coordinator.enable_costs:
                 entities.append(CezMonthlyCostSensor(coordinator, entry, ean))
-                if coordinator.enable_hdo:
+                if coordinator.enable_hdo and not is_single_tariff:
                     entities.extend(
                         [
                             CezMonthlyCostSensor(coordinator, entry, ean, HDO_STATE_VT),
@@ -190,7 +197,7 @@ async def async_setup_entry(
                         ]
                     )
             entities.append(CezLastDayConsumptionSensor(coordinator, entry, ean))
-            if coordinator.enable_hdo:
+            if coordinator.enable_hdo and not is_single_tariff:
                 entities.extend(
                     [
                         CezLastDayConsumptionSensor(coordinator, entry, ean, HDO_STATE_VT),
@@ -199,7 +206,7 @@ async def async_setup_entry(
                 )
             if coordinator.enable_readings:
                 entities.append(CezMeterEstimateSensor(coordinator, entry, ean))
-                if coordinator.enable_hdo:
+                if coordinator.enable_hdo and not is_single_tariff:
                     entities.extend(
                         [
                             CezMeterEstimateTariffSensor(coordinator, entry, ean, HDO_STATE_VT),
@@ -210,13 +217,150 @@ async def async_setup_entry(
             entities.append(CezCurrentPriceSensor(coordinator, entry, ean, hdo_signal))
 
     _remove_disabled_sensor_entities(
-        hass, ean, {entity.unique_id for entity in entities if entity.unique_id}
+        hass,
+        ean,
+        {entity.unique_id for entity in entities if entity.unique_id},
+        coordinator=coordinator,
+        is_production=is_production,
     )
     async_add_entities(entities)
 
 
+def _disabled_sensor_unique_ids(
+    ean: str,
+    coordinator: CezDistribuceCoordinator | None,
+    is_production: bool,
+) -> set[str]:
+    """Vrátí unique_id senzorů, jejichž funkce uživatel explicitně vypnul.
+
+    Nemazat HDO entity jen na základě dynamicky prázdné odpovědi `signals` z API
+    (dočasný výpadek portálu nesmí zničit entity v registru).
+    """
+    if coordinator is None:
+        return set()
+    disabled: set[str] = set()
+    if is_production:
+        disabled.update(
+            {
+                f"{ean}_current_price",
+                f"{ean}_hdo_state",
+                f"{ean}_hdo_schedule",
+                f"{ean}_vt_start",
+                f"{ean}_vt_end",
+                f"{ean}_nt_start",
+                f"{ean}_nt_end",
+                f"{ean}_vt_countdown",
+                f"{ean}_nt_countdown",
+                f"{ean}_reading_vt",
+                f"{ean}_reading_nt",
+                f"{ean}_total_consumption",
+                f"{ean}_meter_estimate",
+                f"{ean}_meter_estimate_vt",
+                f"{ean}_meter_estimate_nt",
+                f"{ean}_monthly_consumption",
+                f"{ean}_monthly_consumption_vt",
+                f"{ean}_monthly_consumption_nt",
+                f"{ean}_monthly_cost",
+                f"{ean}_monthly_cost_vt",
+                f"{ean}_monthly_cost_nt",
+                f"{ean}_last_day_consumption",
+                f"{ean}_last_day_consumption_vt",
+                f"{ean}_last_day_consumption_nt",
+                f"{ean}_consumption_data_until",
+            }
+        )
+        if not coordinator.enable_pnd:
+            disabled.update(
+                {
+                    f"{ean}_total_production",
+                    f"{ean}_monthly_production",
+                    f"{ean}_last_day_production",
+                    f"{ean}_monthly_production_cost",
+                    f"{ean}_production_data_until",
+                }
+            )
+        if not coordinator.enable_costs:
+            disabled.add(f"{ean}_monthly_production_cost")
+        return disabled
+
+    disabled.update(
+        {
+            f"{ean}_total_production",
+            f"{ean}_monthly_production",
+            f"{ean}_last_day_production",
+            f"{ean}_monthly_production_cost",
+            f"{ean}_production_data_until",
+        }
+    )
+    if not coordinator.enable_hdo:
+        disabled.update(
+            {
+                f"{ean}_hdo_state",
+                f"{ean}_hdo_schedule",
+                f"{ean}_vt_start",
+                f"{ean}_vt_end",
+                f"{ean}_nt_start",
+                f"{ean}_nt_end",
+                f"{ean}_vt_countdown",
+                f"{ean}_nt_countdown",
+                f"{ean}_meter_estimate_vt",
+                f"{ean}_meter_estimate_nt",
+                f"{ean}_monthly_consumption_vt",
+                f"{ean}_monthly_consumption_nt",
+                f"{ean}_monthly_cost_vt",
+                f"{ean}_monthly_cost_nt",
+                f"{ean}_last_day_consumption_vt",
+                f"{ean}_last_day_consumption_nt",
+            }
+        )
+    if not coordinator.enable_readings:
+        disabled.update(
+            {
+                f"{ean}_reading_vt",
+                f"{ean}_reading_nt",
+                f"{ean}_total_consumption",
+                f"{ean}_meter_estimate",
+                f"{ean}_meter_estimate_vt",
+                f"{ean}_meter_estimate_nt",
+            }
+        )
+    if not coordinator.enable_pnd:
+        disabled.update(
+            {
+                f"{ean}_meter_estimate",
+                f"{ean}_meter_estimate_vt",
+                f"{ean}_meter_estimate_nt",
+                f"{ean}_monthly_consumption",
+                f"{ean}_monthly_consumption_vt",
+                f"{ean}_monthly_consumption_nt",
+                f"{ean}_monthly_cost",
+                f"{ean}_monthly_cost_vt",
+                f"{ean}_monthly_cost_nt",
+                f"{ean}_last_day_consumption",
+                f"{ean}_last_day_consumption_vt",
+                f"{ean}_last_day_consumption_nt",
+                f"{ean}_consumption_data_until",
+            }
+        )
+    if not coordinator.enable_costs:
+        disabled.update(
+            {
+                f"{ean}_current_price",
+                f"{ean}_monthly_cost",
+                f"{ean}_monthly_cost_vt",
+                f"{ean}_monthly_cost_nt",
+            }
+        )
+    return disabled
+
+
 def _remove_disabled_sensor_entities(
-    hass: HomeAssistant, ean: str, active_unique_ids: set[str]
+    hass: HomeAssistant,
+    ean: str,
+    active_unique_ids: set[str],
+    *,
+    coordinator: CezDistribuceCoordinator | None = None,
+    is_production: bool = False,
 ) -> None:
     """Odstraní z registru senzorů entity, jejichž funkce uživatel vypnul."""
     managed_unique_ids = (
@@ -251,13 +395,23 @@ def _remove_disabled_sensor_entities(
         f"{ean}_consumption_data_until",
         f"{ean}_production_data_until",
     )
+    candidates = (
+        _disabled_sensor_unique_ids(ean, coordinator, is_production)
+        if coordinator is not None
+        else set(managed_unique_ids)
+    )
     registry = er.async_get(hass)
     for uid in managed_unique_ids:
-        if uid in active_unique_ids:
+        if uid in active_unique_ids or uid not in candidates:
             continue
         entity_id = registry.async_get_entity_id("sensor", DOMAIN, uid)
         if entity_id:
-            _LOGGER.info("Odstraňuji vypnutou entitu %s z registru entit.", entity_id)
+            suffix = uid.removeprefix(f"{ean}_")
+            _LOGGER.info(
+                "Odstraňuji vypnutou entitu (%s) pro EAN %s z registru entit.",
+                suffix,
+                mask_ean(ean),
+            )
             registry.async_remove(entity_id)
 
 
@@ -270,9 +424,9 @@ def _remove_stale_production_reading_entities(hass: HomeAssistant, ean: str) -> 
         entity_id = registry.async_get_entity_id("sensor", DOMAIN, f"{ean}_reading_{tariff}")
         if entity_id:
             _LOGGER.info(
-                "Odstraňuji entitu %s - odečty VT/NT u výrobního EAN %s jsou "
+                "Odstraňuji entitu odečtu %s - odečty VT/NT u výrobního EAN %s jsou "
                 "registry odběru, ne dodávky (issue #30).",
-                entity_id,
+                tariff.upper(),
                 mask_ean(ean),
             )
             registry.async_remove(entity_id)
@@ -281,21 +435,14 @@ def _remove_stale_production_reading_entities(hass: HomeAssistant, ean: str) -> 
 class CezTimeAwareSensor(CoordinatorEntity[CezDistribuceCoordinator], SensorEntity):
     """Senzor závislý na aktuálním čase; přepočítá stav každou minutu."""
 
-    _unsub_time_listener: CALLBACK_TYPE | None = None
-
     async def async_added_to_hass(self) -> None:
         """Po přidání do HA spustí minutový přepočet stavu."""
         await super().async_added_to_hass()
-        self._unsub_time_listener = async_track_time_interval(
-            self.hass, self._handle_time_change, timedelta(minutes=1)
+        self.async_on_remove(
+            async_track_time_interval(
+                self.hass, self._handle_time_change, timedelta(minutes=1)
+            )
         )
-
-    async def async_will_remove_from_hass(self) -> None:
-        """Uklidí listener při odebrání entity."""
-        if self._unsub_time_listener is not None:
-            self._unsub_time_listener()
-            self._unsub_time_listener = None
-        await super().async_will_remove_from_hass()
 
     @callback
     def _handle_time_change(self, _: datetime) -> None:
@@ -343,6 +490,8 @@ class CezCurrentPriceSensor(CezTimeAwareSensor):
 
     _attr_icon = "mdi:alpha-c-circle"
     _attr_has_entity_name = True
+    if hasattr(SensorStateClass, "MEASUREMENT"):
+        _attr_state_class = SensorStateClass.MEASUREMENT
 
     @property
     def native_unit_of_measurement(self) -> str:
@@ -385,11 +534,13 @@ class CezCurrentPriceSensor(CezTimeAwareSensor):
 
     @property
     def native_value(self) -> float | None:
+        if self.coordinator.currency_mismatch is not None:
+            return None
         price_vt, price_nt = self._active_prices()
+        if self._is_single_tariff():
+            return price_vt
         windows = _get_nt_windows_around_now(self.coordinator.data, self._hdo_signal)
         if windows is None:
-            if self._is_single_tariff():
-                return price_vt
             return None
 
         hdo_state = _current_hdo_state_from_windows(windows)
@@ -399,15 +550,26 @@ class CezCurrentPriceSensor(CezTimeAwareSensor):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        price_vt, price_nt = self._active_prices()
-        windows = _get_nt_windows_around_now(self.coordinator.data, self._hdo_signal)
-        if windows is not None:
-            hdo_state = _current_hdo_state_from_windows(windows)
-        elif self._is_single_tariff():
+        hdo_state: str | None
+        if self._is_single_tariff():
             hdo_state = HDO_STATE_VT
         else:
-            hdo_state = HDO_STATE_UNKNOWN
+            windows = _get_nt_windows_around_now(self.coordinator.data, self._hdo_signal)
+            hdo_state = (
+                _current_hdo_state_from_windows(windows)
+                if windows is not None
+                else None
+            )
 
+        if self.coordinator.currency_mismatch is not None:
+            return {
+                "stav_hdo": hdo_state,
+                "cena_vt": None,
+                "cena_nt": None,
+                "neshoda_meny": self.coordinator.currency_mismatch,
+            }
+
+        price_vt, price_nt = self._active_prices()
         return {
             "stav_hdo": hdo_state,
             "cena_vt": price_vt,
@@ -436,21 +598,30 @@ class CezHdoStateSensor(CezTimeAwareSensor):
         self._attr_device_info = _device_info(entry, ean, DEVICE_GROUP_HDO)
 
     @property
-    def native_value(self) -> str:
-        """Vrátí VT nebo NT podle toho, jestli aktuální čas leží v NT intervalu."""
+    def native_value(self) -> str | None:
+        """Vrátí VT nebo NT podle toho, jestli aktuální čas leží v NT intervalu, jinak None."""
         windows = _get_nt_windows_around_now(self.coordinator.data, self._hdo_signal)
         if windows is None:
-            return HDO_STATE_UNKNOWN
+            return None
         return _current_hdo_state_from_windows(windows)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         now = _local_now()
         intervals = _get_todays_intervals(self.coordinator.data, self._hdo_signal) or []
-        current_state = _state_for_minute(intervals, now.hour * 60 + now.minute)
+        windows = _get_nt_windows_around_now(self.coordinator.data, self._hdo_signal)
+        current_state = (
+            _current_hdo_state_from_windows(windows)
+            if windows is not None
+            else _state_for_minute(intervals, now.hour * 60 + now.minute)
+        )
 
-        current_window = _current_tariff_window_absolute(intervals, current_state, now)
-        next_window = _next_tariff_window_absolute(intervals, HDO_STATE_NT, now)
+        current_window = _resolve_current_tariff_window(
+            windows, intervals, current_state, now
+        )
+        next_window = _resolve_next_tariff_window(
+            windows, intervals, HDO_STATE_NT, now
+        )
         return {
             "hdo_signal": self._hdo_signal,
             "nt_intervals_dnes": _format_nt_intervals(intervals),
@@ -479,6 +650,22 @@ class CezHdoScheduleSensor(CezTimeAwareSensor):
         self._attr_unique_id = f"{ean}_hdo_schedule"
         self._attr_name = "Spínání HDO dnes"
         self._attr_device_info = _device_info(entry, ean, DEVICE_GROUP_HDO)
+
+    async def async_added_to_hass(self) -> None:
+        """Dnešní plán HDO se mění jen při přechodu půlnoci, ne každou minutu."""
+        if callable(async_track_time_change):
+            await CoordinatorEntity.async_added_to_hass(self)
+            self.async_on_remove(
+                async_track_time_change(
+                    self.hass,
+                    self._handle_time_change,
+                    hour=0,
+                    minute=0,
+                    second=1,
+                )
+            )
+            return
+        await super().async_added_to_hass()
 
     @property
     def native_value(self) -> int | None:
@@ -532,6 +719,20 @@ class CezTariffBoundarySensor(CezTimeAwareSensor):
     @property
     def native_value(self) -> str | None:
         intervals = _get_todays_intervals(self.coordinator.data, self._hdo_signal)
+        windows = _get_nt_windows_around_now(self.coordinator.data, self._hdo_signal)
+        if intervals is None and windows is None:
+            return None
+        now = _local_now()
+        active_window = _resolve_current_tariff_window(
+            windows, intervals or [], self._tariff, now
+        )
+        if active_window is None:
+            active_window = _resolve_next_tariff_window(
+                windows, intervals or [], self._tariff, now
+            )
+        if active_window is not None:
+            target = active_window[0] if self._boundary == "start" else active_window[1]
+            return target.strftime("%H:%M")
         if intervals is None:
             return None
         window = _tariff_window(intervals, self._tariff)
@@ -544,7 +745,9 @@ class CezTariffBoundarySensor(CezTimeAwareSensor):
 class CezTariffCountdownSensor(CezTimeAwareSensor):
     """Minutový odpočet do konce VT/NT období."""
 
-    _attr_native_unit_of_measurement = "min"
+    if hasattr(SensorDeviceClass, "DURATION"):
+        _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.MINUTES
     _attr_icon = "mdi:timer-outline"
     _attr_has_entity_name = True
     _attr_entity_registry_enabled_default = False
@@ -569,6 +772,21 @@ class CezTariffCountdownSensor(CezTimeAwareSensor):
     @property
     def native_value(self) -> int | None:
         intervals = _get_todays_intervals(self.coordinator.data, self._hdo_signal)
+        windows = _get_nt_windows_around_now(self.coordinator.data, self._hdo_signal)
+        if intervals is None and windows is None:
+            return None
+        now = _local_now().replace(second=0, microsecond=0)
+        active_window = _resolve_current_tariff_window(
+            windows, intervals or [], self._tariff, now
+        )
+        if active_window is None:
+            active_window = _resolve_next_tariff_window(
+                windows, intervals or [], self._tariff, now
+            )
+        if active_window is not None:
+            remaining = int((active_window[1] - now).total_seconds() // 60)
+            if remaining >= 0:
+                return remaining
         if intervals is None:
             return None
         return _minutes_until_tariff_end(intervals, self._tariff)
@@ -600,19 +818,11 @@ class CezReadingSensor(CoordinatorEntity[CezDistribuceCoordinator], SensorEntity
     @property
     def native_value(self) -> float | None:
         """Poslední hodnota odečtu v kWh."""
-        readings = self.coordinator.data.get(DATA_READINGS) if self.coordinator.data else None
-        if not readings or not isinstance(readings, list):
+        latest = _latest_reading(self.coordinator.data)
+        if latest is None:
             return None
-        latest = readings[0]
         key = "stavVt" if self._tariff == "VT" else "stavNt"
-        raw = latest.get(key)
-        if raw is None:
-            return None
-        try:
-            return float(str(raw).strip())
-        except (ValueError, TypeError):
-            _LOGGER.warning("Nelze převést hodnotu '%s' na float (tarif %s)", raw, self._tariff)
-            return None
+        return _reading_value(latest, key)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -620,8 +830,10 @@ class CezReadingSensor(CoordinatorEntity[CezDistribuceCoordinator], SensorEntity
         if not readings or not isinstance(readings, list):
             return {}
         latest = readings[0]
+        if not isinstance(latest, dict):
+            return {}
         return {
-            "datum_odectu": latest.get("datumOdectu", "").split("T")[0],
+            "datum_odectu": (latest.get("datumOdectu") or "").split("T")[0],
             "cas_odectu": latest.get("casOdectu"),
             "duvod_odectu": latest.get("duvodOdectuText"),
             "provedl": latest.get("istablartText"),
@@ -672,7 +884,7 @@ class CezTotalConsumptionSensor(CoordinatorEntity[CezDistribuceCoordinator], Sen
         return {
             "spotreba_vt": _reading_value(latest, "stavVt"),
             "spotreba_nt": _reading_value(latest, "stavNt"),
-            "datum_odectu": latest.get("datumOdectu", "").split("T")[0],
+            "datum_odectu": (latest.get("datumOdectu") or "").split("T")[0],
             "cas_odectu": latest.get("casOdectu"),
         }
 
@@ -1289,26 +1501,25 @@ class CezConsumptionFreshnessSensor(CoordinatorEntity[CezDistribuceCoordinator],
                 "pnd_typ_mereni": info.get("measurement_types"),
             }
         )
-        if info.get("probes") is not None:
-            attrs["pnd_sondy_kodu"] = info.get("probes")
         return attrs
 
 
 def _latest_reading(data: dict | None) -> dict | None:
-    """Vrátí poslední záznam odečtu, pokud existuje."""
+    """Vrátí poslední záznam odečtu, pokud existuje a je slovník."""
     readings = data.get(DATA_READINGS) if data else None
     if not readings or not isinstance(readings, list):
         return None
-    return readings[0]
+    latest = readings[0]
+    return latest if isinstance(latest, dict) else None
 
 
 def _reading_value(reading: dict, key: str) -> float | None:
-    """Bezpečně převede hodnotu odečtu na float."""
+    """Bezpečně převede hodnotu odečtu na float (podporuje tečku i čárku)."""
     raw = reading.get(key)
     if raw is None:
         return None
     try:
-        return float(str(raw).strip())
+        return float(str(raw).strip().replace(",", "."))
     except (ValueError, TypeError):
         _LOGGER.warning("Nelze převést hodnotu '%s' na float (klíč %s)", raw, key)
         return None
@@ -1401,7 +1612,14 @@ def _get_nt_windows_around_now(data: dict | None, hdo_signal: str) -> list[tuple
 
             windows.append((start_dt, end_dt))
 
-    return sorted(windows, key=lambda item: item[0])
+    windows.sort(key=lambda item: item[0])
+    merged: list[tuple[datetime, datetime]] = []
+    for start_dt, end_dt in windows:
+        if merged and start_dt <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end_dt))
+        else:
+            merged.append((start_dt, end_dt))
+    return merged
 
 
 def _parse_signal_date(raw: Any) -> date | None:
@@ -1439,6 +1657,58 @@ def _next_nt_window(
         if start > now:
             return start, end
     return None
+
+
+def _resolve_current_tariff_window(
+    windows: list[tuple[datetime, datetime]] | None,
+    intervals: list[dict],
+    tariff: str,
+    now: datetime,
+) -> tuple[datetime, datetime] | None:
+    """Vrátí aktuální okno tarifu konzistentní s vícedenními NT okny (i přes půlnoc)."""
+    now_min = now.replace(second=0, microsecond=0)
+    if windows:
+        current_nt = _current_nt_window(windows, now_min)
+        if tariff == HDO_STATE_NT:
+            return current_nt
+        if tariff == HDO_STATE_VT:
+            if current_nt is not None:
+                return None
+            prev_ends = [end for _, end in windows if end <= now_min]
+            next_starts = [start for start, _ in windows if start > now_min]
+            if prev_ends and next_starts:
+                return max(prev_ends), min(next_starts)
+    return _current_tariff_window_absolute(intervals, tariff, now_min)
+
+
+def _resolve_next_tariff_window(
+    windows: list[tuple[datetime, datetime]] | None,
+    intervals: list[dict],
+    tariff: str,
+    now: datetime,
+) -> tuple[datetime, datetime] | None:
+    """Vrátí nejbližší budoucí okno tarifu s podporou přechodu přes půlnoc."""
+    now_min = now.replace(second=0, microsecond=0)
+    if windows:
+        if tariff == HDO_STATE_NT:
+            nxt = _next_nt_window(windows, now_min)
+            if nxt is not None:
+                return nxt
+        elif tariff == HDO_STATE_VT:
+            current_nt = _current_nt_window(windows, now_min)
+            if current_nt is not None:
+                vt_start = current_nt[1]
+                following = [s for s, _ in windows if s > vt_start]
+                if following:
+                    return vt_start, min(following)
+            else:
+                nxt_nt = _next_nt_window(windows, now_min)
+                if nxt_nt is not None:
+                    vt_start = nxt_nt[1]
+                    following = [s for s, _ in windows if s > vt_start]
+                    if following:
+                        return vt_start, min(following)
+    return _next_tariff_window_absolute(intervals, tariff, now_min)
 
 
 def _current_minute() -> int:
@@ -1502,9 +1772,8 @@ def _normalize_nt_intervals(intervals: list[dict]) -> list[tuple[int, int]]:
     return normalized
 
 
-def _is_minute_in_nt(intervals: list[dict], minute: int) -> bool:
+def _is_minute_in_segments(segments: list[tuple[int, int]], minute: int) -> bool:
     minute %= 24 * 60
-    segments = _normalize_nt_intervals(intervals)
     for start, end in segments:
         if start <= minute < end:
             return True
@@ -1513,16 +1782,25 @@ def _is_minute_in_nt(intervals: list[dict], minute: int) -> bool:
     return False
 
 
+def _state_for_minute_segments(segments: list[tuple[int, int]], minute: int) -> str:
+    return HDO_STATE_NT if _is_minute_in_segments(segments, minute) else HDO_STATE_VT
+
+
+def _is_minute_in_nt(intervals: list[dict], minute: int) -> bool:
+    return _is_minute_in_segments(_normalize_nt_intervals(intervals), minute)
+
+
 def _state_for_minute(intervals: list[dict], minute: int) -> str:
-    return HDO_STATE_NT if _is_minute_in_nt(intervals, minute) else HDO_STATE_VT
+    return _state_for_minute_segments(_normalize_nt_intervals(intervals), minute)
 
 
 def _tariff_window(intervals: list[dict], tariff: str) -> tuple[int, int] | None:
     """Vrátí start/end (v minutách dne) pro aktuální nebo nejbližší období tarifu."""
     now = _current_minute()
+    segments = _normalize_nt_intervals(intervals)
 
     def _is_tariff(minute: int) -> bool:
-        return _state_for_minute(intervals, minute) == tariff
+        return _state_for_minute_segments(segments, minute) == tariff
 
     if _is_tariff(now):
         start_offset = 0
@@ -1555,9 +1833,10 @@ def _tariff_window(intervals: list[dict], tariff: str) -> tuple[int, int] | None
 def _minutes_until_tariff_end(intervals: list[dict], tariff: str) -> int | None:
     """Vrátí počet minut do konce aktuálního nebo nejbližšího období tarifu."""
     now = _current_minute()
+    segments = _normalize_nt_intervals(intervals)
 
     def _is_tariff(minute: int) -> bool:
-        return _state_for_minute(intervals, minute) == tariff
+        return _state_for_minute_segments(segments, minute) == tariff
 
     started = False
     for offset in range(0, 2 * 24 * 60 + 1):
@@ -1578,19 +1857,20 @@ def _current_tariff_window_absolute(
     # (issue #50).
     now = now.replace(second=0, microsecond=0)
     now_minute = now.hour * 60 + now.minute
+    segments = _normalize_nt_intervals(intervals)
 
-    if _state_for_minute(intervals, now_minute) != tariff:
+    if _state_for_minute_segments(segments, now_minute) != tariff:
         return None
 
     start_offset = 0
     for back in range(1, 24 * 60 + 1):
-        if _state_for_minute(intervals, now_minute - back) != tariff:
+        if _state_for_minute_segments(segments, now_minute - back) != tariff:
             break
         start_offset = -back
 
     end_offset = 0
     for forward in range(1, 24 * 60 + 1):
-        if _state_for_minute(intervals, now_minute + forward) != tariff:
+        if _state_for_minute_segments(segments, now_minute + forward) != tariff:
             end_offset = forward
             break
 
@@ -1611,19 +1891,20 @@ def _next_tariff_window_absolute(
     # (issue #50).
     now = now.replace(second=0, microsecond=0)
     now_minute = now.hour * 60 + now.minute
+    segments = _normalize_nt_intervals(intervals)
 
-    in_tariff = _state_for_minute(intervals, now_minute) == tariff
+    in_tariff = _state_for_minute_segments(segments, now_minute) == tariff
     search_start = 1
 
     if in_tariff:
         for offset in range(1, 24 * 60 + 1):
-            if _state_for_minute(intervals, now_minute + offset) != tariff:
+            if _state_for_minute_segments(segments, now_minute + offset) != tariff:
                 search_start = offset + 1
                 break
 
     start_offset = None
     for offset in range(search_start, 2 * 24 * 60 + 1):
-        if _state_for_minute(intervals, now_minute + offset) == tariff:
+        if _state_for_minute_segments(segments, now_minute + offset) == tariff:
             start_offset = offset
             break
 
@@ -1632,7 +1913,7 @@ def _next_tariff_window_absolute(
 
     end_offset = None
     for offset in range(start_offset + 1, start_offset + 24 * 60 + 1):
-        if _state_for_minute(intervals, now_minute + offset) != tariff:
+        if _state_for_minute_segments(segments, now_minute + offset) != tariff:
             end_offset = offset
             break
 

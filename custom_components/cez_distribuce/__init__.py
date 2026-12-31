@@ -30,6 +30,11 @@ except ImportError:  # unit testy bez plného HA
     ServiceValidationError = ValueError  # type: ignore[assignment,misc]
 
 try:
+    from homeassistant.helpers import config_validation as cv
+except ImportError:  # unit testy bez plného HA
+    cv = None  # type: ignore[assignment]
+
+try:
     from homeassistant.helpers.service import async_register_admin_service
 except ImportError:  # unit testy bez plného HA
     async_register_admin_service = None  # type: ignore[assignment]
@@ -39,6 +44,11 @@ try:
 except ImportError:  # unit testy bez plného HA
     dr = None  # type: ignore[assignment]
     er = None  # type: ignore[assignment]
+
+try:
+    from homeassistant.helpers.aiohttp_client import async_create_clientsession
+except ImportError:  # unit testy bez plného HA
+    async_create_clientsession = None  # type: ignore[assignment]
 
 try:
     from homeassistant.util.ssl import get_default_context
@@ -96,18 +106,80 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR]
 
+if cv is not None and hasattr(cv, "config_entry_only_config_schema"):
+    CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+_STR_VALIDATOR = cv.string if (cv is not None and hasattr(cv, "string")) else vol.Coerce(str)
+_BOOL_VALIDATOR = cv.boolean if (cv is not None and hasattr(cv, "boolean")) else bool
+_DATE_VALIDATOR = (
+    vol.Any(cv.date, cv.string)
+    if (cv is not None and hasattr(cv, "date") and hasattr(cv, "string") and hasattr(vol, "Any"))
+    else object
+)
+
 SERVICE_RECALCULATE_SCHEMA = vol.Schema(
     {
-        vol.Optional(CONF_EAN): str,
+        vol.Optional(CONF_EAN): _STR_VALIDATOR,
         vol.Optional("days"): vol.All(
             vol.Coerce(int), vol.Range(min=1, max=365 * MAX_BACKFILL_YEARS)
         ),
-        vol.Optional("start_date"): object,
-        vol.Optional("end_date"): object,
-        vol.Optional("recalculate_costs_only", default=False): bool,
-        vol.Optional("dry_run", default=False): bool,
+        vol.Optional("start_date"): _DATE_VALIDATOR,
+        vol.Optional("end_date"): _DATE_VALIDATOR,
+        vol.Optional("recalculate_costs_only", default=False): _BOOL_VALIDATOR,
+        vol.Optional("dry_run", default=False): _BOOL_VALIDATOR,
     }
 )
+
+
+def _validation_error(
+    translation_key: str,
+    fallback_message: str,
+    placeholders: dict[str, str] | None = None,
+) -> Exception:
+    """Vytvoří přeložitelnou ServiceValidationError (s fallbackem pro unit testy)."""
+    try:
+        return ServiceValidationError(
+            fallback_message,
+            translation_domain=DOMAIN,
+            translation_key=translation_key,
+            translation_placeholders=placeholders,
+        )
+    except TypeError:
+        return ServiceValidationError(fallback_message)
+
+
+def get_coordinator(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> CezDistribuceCoordinator | None:
+    """Vrátí koordinátor z `entry.runtime_data` (se zálohou na `hass.data`)."""
+    coord = getattr(entry, "runtime_data", None)
+    if isinstance(coord, CezDistribuceCoordinator):
+        return coord
+    fallback = (hass.data.get(DOMAIN) or {}).get(entry.entry_id)
+    return fallback if isinstance(fallback, CezDistribuceCoordinator) else None
+
+
+def _all_loaded_coordinators(hass: HomeAssistant) -> list[CezDistribuceCoordinator]:
+    """Vrátí všechny aktivní koordinátory z načtených config entries i případného hass.data."""
+    coordinators: list[CezDistribuceCoordinator] = []
+    seen_ids: set[int] = set()
+    config_entries = getattr(hass, "config_entries", None)
+    loaded_fn = (
+        getattr(config_entries, "async_loaded_entries", None)
+        if config_entries is not None
+        else None
+    )
+    if callable(loaded_fn):
+        for entry in loaded_fn(DOMAIN):
+            coord = getattr(entry, "runtime_data", None)
+            if isinstance(coord, CezDistribuceCoordinator) and id(coord) not in seen_ids:
+                seen_ids.add(id(coord))
+                coordinators.append(coord)
+    for coord in (hass.data.get(DOMAIN) or {}).values():
+        if isinstance(coord, CezDistribuceCoordinator) and id(coord) not in seen_ids:
+            seen_ids.add(id(coord))
+            coordinators.append(coord)
+    return coordinators
 
 
 def _parse_service_date(raw: Any, field_name: str) -> date:
@@ -119,19 +191,53 @@ def _parse_service_date(raw: Any, field_name: str) -> date:
     try:
         return parse_iso_date(raw)
     except PriceScheduleError as err:
-        raise ServiceValidationError(
-            f"Neplatná hodnota parametru '{field_name}': {err}"
+        raise _validation_error(
+            "invalid_date",
+            f"Invalid value for '{field_name}': {err}",
+            {"field": field_name},
         ) from err
 
 
+def _make_session_factory(hass: HomeAssistant) -> Any:
+    """Vrátí továrnu na aiohttp sessions sdílející HA connector (pokud běží v HA)."""
+    if callable(async_create_clientsession):
+        return lambda **kwargs: async_create_clientsession(
+            hass, auto_cleanup=False, **kwargs
+        )
+    return None
+
+
 def _async_create_background_task(
-    hass: HomeAssistant, coro: Coroutine[Any, Any, Any], name: str
+    hass: HomeAssistant,
+    coro: Coroutine[Any, Any, Any],
+    name: str,
+    *,
+    entry: ConfigEntry | None = None,
+    coordinator: CezDistribuceCoordinator | None = None,
 ) -> Any:
     """Spustí úlohu na pozadí tak, aby neblokovala start Home Assistantu."""
-    create_bg = getattr(hass, "async_create_background_task", None)
-    if callable(create_bg):
-        return create_bg(coro, name)
-    return hass.async_create_task(coro, name=name)
+    entry_create_bg = (
+        getattr(entry, "async_create_background_task", None)
+        if entry is not None
+        else None
+    )
+    if callable(entry_create_bg):
+        task = entry_create_bg(hass, coro, name)
+    else:
+        create_bg = getattr(hass, "async_create_background_task", None)
+        if callable(create_bg):
+            task = create_bg(coro, name)
+        else:
+            task = hass.async_create_task(coro, name=name)
+    if coordinator is not None and hasattr(coordinator, "track_background_task"):
+        coordinator.track_background_task(task)
+    return task
+
+
+async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
+    """Zaregistruje doménové služby ČEZ při startu Home Assistantu."""
+    _async_register_services(hass)
+    return True
 
 
 def _async_register_services(hass: HomeAssistant) -> None:
@@ -139,7 +245,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
     if hass.services.has_service(DOMAIN, SERVICE_RECALCULATE_STATISTICS):
         return
 
-    async def _handle_recalculate(call: ServiceCall) -> dict[str, Any]:
+    async def _handle_recalculate(call: ServiceCall) -> dict[str, Any] | None:
         target_ean = (call.data.get(CONF_EAN) or "").strip()
         raw_days = call.data.get("days")
         raw_start = call.data.get("start_date")
@@ -155,38 +261,44 @@ def _async_register_services(hass: HomeAssistant) -> None:
         end_date: date | None = None
         if raw_start is not None or raw_end is not None:
             if raw_start is None or raw_end is None:
-                raise ServiceValidationError(
-                    "Pro kalendářové období vyplňte oba parametry: start_date i end_date."
+                raise _validation_error(
+                    "missing_date_pair",
+                    "Both 'start_date' and 'end_date' must be provided together.",
                 )
             if raw_days is not None:
-                raise ServiceValidationError(
-                    "Nelze kombinovat parametr 'days' s parametry 'start_date' / 'end_date'."
+                raise _validation_error(
+                    "days_with_dates",
+                    "Do not combine 'days' with 'start_date' / 'end_date'.",
                 )
             start_date = _parse_service_date(raw_start, "start_date")
             end_date = _parse_service_date(raw_end, "end_date")
             if end_date < start_date:
-                raise ServiceValidationError(
-                    "Parametr 'end_date' nesmí být dříve než 'start_date'."
+                raise _validation_error(
+                    "end_before_start",
+                    "'end_date' must not be earlier than 'start_date'.",
                 )
-            if (end_date - start_date).days > 365 * MAX_BACKFILL_YEARS:
-                raise ServiceValidationError(
-                    f"Rozsah přepočtu nesmí překročit {365 * MAX_BACKFILL_YEARS} dní."
+            if (end_date - start_date).days + 1 > 365 * MAX_BACKFILL_YEARS:
+                raise _validation_error(
+                    "date_range_too_large",
+                    f"Recalculation range cannot exceed {365 * MAX_BACKFILL_YEARS} days.",
+                    {"max_days": str(365 * MAX_BACKFILL_YEARS)},
                 )
             days = max(1, (end_date - start_date).days + 1)
         else:
             days = int(raw_days) if raw_days is not None else 30
 
-        coordinators = [
-            coord
-            for coord in (hass.data.get(DOMAIN) or {}).values()
-            if isinstance(coord, CezDistribuceCoordinator)
-        ]
+        coordinators = _all_loaded_coordinators(hass)
         matched = 0
         results: list[dict[str, Any]] = []
         for coordinator in coordinators:
             if target_ean and coordinator.ean != target_ean:
                 continue
-            if not target_ean and coordinator.is_production and not coordinator.enable_costs:
+            if (
+                not target_ean
+                and recalculate_costs_only
+                and coordinator.is_production
+                and not coordinator.enable_costs
+            ):
                 continue
             matched += 1
             call_kwargs: dict[str, Any] = {
@@ -200,7 +312,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
             try:
                 res = await coordinator.async_recalculate_statistics(**call_kwargs)
             except ConfigEntryAuthFailed as err:
-                coordinator.trigger_reauth()
+                await coordinator.async_handle_auth_failed(err)
                 raise HomeAssistantError(str(err)) from err
             if isinstance(res, dict):
                 results.append(res)
@@ -211,6 +323,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 SERVICE_RECALCULATE_STATISTICS,
                 mask_ean(target_ean),
             )
+        if not getattr(call, "return_response", True):
+            return None
         return {
             "dry_run": dry_run,
             "matched": matched,
@@ -319,9 +433,7 @@ async def _async_enrich_partner_and_anlage(
             "Přihlášení do ČEZ při doplňování metadat selhalo (%s); spouštím re-autorizaci.",
             err,
         )
-        start_reauth = getattr(entry, "async_start_reauth", None)
-        if callable(start_reauth):
-            start_reauth(hass)
+        await coordinator.async_handle_auth_failed(err, entry=entry)
     except Exception:  # noqa: BLE001
         _LOGGER.exception(
             "Nepodařilo se doplnit metadata pro hodinová data; "
@@ -439,7 +551,7 @@ async def _async_background_startup(
                 coordinator.async_set_updated_data(coordinator.data)
         except Exception:  # noqa: BLE001
             _LOGGER.debug("Hydratace PND z Recorderu na pozadí selhala.", exc_info=True)
-    needs_portal_login = coordinator.needs_portal_fetch or (
+    needs_portal_login = coordinator.needs_portal_auth or (
         coordinator.enable_pnd and (not partner or not anlage)
     )
     if needs_portal_login:
@@ -453,9 +565,7 @@ async def _async_background_startup(
             raise
         except CezInvalidCredentialsError as err:
             _LOGGER.warning("Přihlášení do ČEZ selhalo (%s); spouštím re-autorizaci.", err)
-            start_reauth = getattr(entry, "async_start_reauth", None)
-            if callable(start_reauth):
-                start_reauth(hass)
+            await coordinator.async_handle_auth_failed(err, entry=entry)
             return
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning(
@@ -478,6 +588,8 @@ async def _async_background_startup(
     t_env = time.monotonic()
     try:
         await coordinator.async_refresh()
+        if getattr(coordinator, "last_update_success", True) is False:
+            return
         await coordinator.async_save_portal_cache_now()
         if coordinator.enable_pnd and (not partner or not anlage):
             await _async_enrich_partner_and_anlage(hass, entry, client, coordinator, uid)
@@ -485,9 +597,7 @@ async def _async_background_startup(
         raise
     except ConfigEntryAuthFailed as err:
         _LOGGER.warning("Přihlášení do ČEZ selhalo (%s); spouštím re-autorizaci.", err)
-        start_reauth = getattr(entry, "async_start_reauth", None)
-        if callable(start_reauth):
-            start_reauth(hass)
+        await coordinator.async_handle_auth_failed(err, entry=entry)
         return
     except Exception:  # noqa: BLE001
         _LOGGER.exception("Úvodní aktualizace ČEZ na pozadí selhala.")
@@ -531,13 +641,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if entry.data.get(CONF_PORTAL_ENVIRONMENT) and entry.data.get(CONF_PORTAL_PARTNER)
         else None
     )
-    ssl_context = get_default_context() if get_default_context is not None else None
-    client = CezDistribuceApiClient(
-        username=username,
-        password=password,
-        portal_environment=portal_environment,
-        ssl_context=ssl_context,
+    session_factory = _make_session_factory(hass)
+    ssl_context = (
+        get_default_context()
+        if session_factory is None and get_default_context is not None
+        else None
     )
+    client_kwargs: dict[str, Any] = {
+        "username": username,
+        "password": password,
+        "portal_environment": portal_environment,
+        "ssl_context": ssl_context,
+    }
+    if session_factory is not None:
+        client_kwargs["session_factory"] = session_factory
+    client = CezDistribuceApiClient(**client_kwargs)
 
     partner = entry.data.get(CONF_PARTNER, "")
     anlage = entry.data.get(CONF_ANLAGE, "")
@@ -614,21 +732,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # stažení dat z ČEZ provedeme na pozadí bez blokování startu HA.
     if await coordinator.async_hydrate_from_cache():
         t_cache = time.monotonic()
-        hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+        entry.runtime_data = coordinator
         _async_register_services(hass)
         _ensure_main_device(hass, entry, ean)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         _cleanup_empty_subdevices(hass, ean)
         t_platforms = time.monotonic()
-        bg_task = _async_create_background_task(
+        entry.async_on_unload(client.async_close)
+        _async_create_background_task(
             hass,
             _async_background_startup(
                 hass, entry, client, coordinator, uid, ean, partner, anlage
             ),
-            name=f"{DOMAIN} background startup {ean}",
+            name=f"{DOMAIN} background startup {mask_ean(ean)}",
+            entry=entry,
+            coordinator=coordinator,
         )
-        entry.async_on_unload(bg_task.cancel)
-        entry.async_on_unload(client.async_close)
         _LOGGER.info(
             "Start ČEZ (EAN %s) z cache dokončen za %.2f s (cache=%.2f s, platformy=%.2f s); "
             "přihlášení a aktualizace běží na pozadí.",
@@ -641,7 +760,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # První spuštění (bez cache): synchronní přihlášení a načtení portálových dat,
     # aby se spolehlivě rozpoznal typ tarifu (jednotarif vs. HDO) a ověřilo heslo.
-    needs_portal_login = coordinator.needs_portal_fetch or (
+    needs_portal_login = coordinator.needs_portal_auth or (
         enable_pnd and (not partner or not anlage)
     )
     if needs_portal_login:
@@ -677,7 +796,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         t_refresh - t_login,
     )
 
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    entry.runtime_data = coordinator
     _async_register_services(hass)
 
     _ensure_main_device(hass, entry, ean)
@@ -686,28 +805,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     t_platforms = time.monotonic()
     _LOGGER.debug("Platformy ČEZ byly načteny.")
     if enable_pnd and partner and anlage:
-        pnd_task = _async_create_background_task(
+        _async_create_background_task(
             hass,
             coordinator.async_sync_pnd_in_background(),
-            name=f"{DOMAIN} initial pnd sync {ean}",
+            name=f"{DOMAIN} initial pnd sync {mask_ean(ean)}",
+            entry=entry,
+            coordinator=coordinator,
         )
-        entry.async_on_unload(pnd_task.cancel)
         _LOGGER.debug("Synchronizace hodinových dat (MEPAS) běží na pozadí.")
     else:
         if enable_pnd:
-            task = _async_create_background_task(
+            _async_create_background_task(
                 hass,
                 _async_enrich_partner_and_anlage(hass, entry, client, coordinator, uid),
                 name=f"{DOMAIN} enrich supply point metadata",
+                entry=entry,
+                coordinator=coordinator,
             )
-            entry.async_on_unload(task.cancel)
             _LOGGER.debug("Dohledání metadat hodinových dat běží na pozadí.")
-        cache_task = _async_create_background_task(
+        _async_create_background_task(
             hass,
             coordinator.async_save_portal_cache_now(),
-            name=f"{DOMAIN} save portal cache {ean}",
+            name=f"{DOMAIN} save portal cache {mask_ean(ean)}",
+            entry=entry,
+            coordinator=coordinator,
         )
-        entry.async_on_unload(cache_task.cancel)
     _LOGGER.info(
         "Start ČEZ (EAN %s) bez cache (%s) dokončen za %.2f s "
         "(login+prostředí=%.2f s, refresh=%.2f s, platformy=%.2f s).",
@@ -722,22 +844,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Odstraní integraci."""
-    coordinator = (hass.data.get(DOMAIN) or {}).get(entry.entry_id)
+    """Odstraní integraci a bezpečně ukončí úlohy na pozadí, Store i HTTP sessions."""
+    coordinator = get_coordinator(hass, entry)
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        if coordinator is not None and hasattr(coordinator, "async_flush_stores"):
-            await coordinator.async_flush_stores()
-        hass.data[DOMAIN].pop(entry.entry_id, None)
-        if not hass.data.get(DOMAIN) and hass.services.has_service(
-            DOMAIN, SERVICE_RECALCULATE_STATISTICS
-        ):
-            hass.services.async_remove(DOMAIN, SERVICE_RECALCULATE_STATISTICS)
+        if coordinator is not None:
+            if hasattr(coordinator, "async_shutdown"):
+                await coordinator.async_shutdown()
+            if hasattr(coordinator, "async_cancel_background_tasks"):
+                await coordinator.async_cancel_background_tasks()
+            if hasattr(coordinator, "async_flush_stores"):
+                await coordinator.async_flush_stores()
+            if hasattr(coordinator, "async_close_client"):
+                await coordinator.async_close_client()
+        (hass.data.get(DOMAIN) or {}).pop(entry.entry_id, None)
     return unload_ok
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Uklidí uložená data a oznámení při smazání config entry."""
     ean = entry.data.get(CONF_EAN, "")
-    if ean:
-        await async_remove_storage_for_ean(hass, ean)
+    entry_id = getattr(entry, "entry_id", None)
+    if ean or entry_id:
+        await async_remove_storage_for_ean(hass, ean, entry_id=entry_id)

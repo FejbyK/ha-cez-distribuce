@@ -1,6 +1,6 @@
 {
   "name": "ČEZ Distribuce",
   "hide_default_branch": true,
-  "homeassistant": "2024.12.0",
+  "homeassistant": "2026.12.2",
   "country": "CZ"
 }

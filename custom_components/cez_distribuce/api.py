@@ -12,7 +12,7 @@ import secrets
 import time
 import urllib.parse
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -79,6 +79,8 @@ CEZ_DISTRIBUCE_BASE_URL = "https://dip.cezdistribuce.cz/irj/portal"
 LOGIN_RETRIES = 2
 TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
 DEFAULT_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0)
+MEPAS_FRESH_TOKEN_403_SKIP_SECONDS = 30.0
+STANDALONE_MAX_HEADER_SIZE = 65536
 PND_PORTAL_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -207,6 +209,12 @@ def _mask_text(text: str) -> str:
     return _DIGITS_RE.sub("#", _EMAIL_RE.sub("<email>", text))
 
 
+def _safe_path(path: str) -> str:
+    """Zamaskuje citlivé segmenty (partner ID, EAN, dlouhá čísla) v cestě URL."""
+    safe = _SENSITIVE_PATH_RE.sub(r"\1<redacted>", path or "")
+    return _LONG_NUMERIC_SEGMENT_RE.sub("/<redacted>", safe)
+
+
 def _describe_page(url: str, status: int, html: str) -> dict[str, Any]:
     """Vrátí strukturu neočekávané stránky pro diagnostiku (bez osobních údajů).
 
@@ -217,15 +225,12 @@ def _describe_page(url: str, status: int, html: str) -> dict[str, Any]:
     info: dict[str, Any] = {
         "status": status,
         "host": parsed.hostname,
-        "path": parsed.path,
+        "path": _safe_path(parsed.path),
         "query_keys": sorted(urllib.parse.parse_qs(parsed.query).keys()),
     }
     soup = BeautifulSoup(html or "", "html.parser")
     info["title"] = _mask_text(soup.title.get_text(strip=True)) if soup.title else None
-    info["headings"] = [
-        _mask_text(h.get_text(" ", strip=True))[:120]
-        for h in soup.find_all(["h1", "h2", "h3"])[:8]
-    ]
+    info["heading_count"] = len(soup.find_all(["h1", "h2", "h3"]))
     forms = []
     for form in soup.find_all("form")[:5]:
         action = urllib.parse.urlparse(form.get("action") or "")
@@ -247,7 +252,7 @@ def _describe_page(url: str, status: int, html: str) -> dict[str, Any]:
             {
                 "id": form.get("id"),
                 "method": (form.get("method") or "get").lower(),
-                "action_path": action.path or None,
+                "action_path": _safe_path(action.path) if action.path else None,
                 "fields": fields[:30],
                 "radio_groups": radios,
             }
@@ -255,8 +260,12 @@ def _describe_page(url: str, status: int, html: str) -> dict[str, Any]:
     info["forms"] = forms
     text = soup.get_text(" ", strip=True).lower()
     info["account_selection_hints"] = [h for h in _ACCOUNT_SELECTION_HINTS if h in text]
-    info["_text_preview"] = _mask_text(" ".join(soup.get_text(" ", strip=True).split()))[:800]
     return info
+
+
+_SCRIPT_STYLE_RE = re.compile(r"(?is)<(script|style)\b[^>]*>.*?</\1>")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_INVALID_CRED_MARKERS = ("nesprávné", "neplatné", "chybné", "incorrect")
 
 
 def _is_login_form(html: str) -> bool:
@@ -268,27 +277,46 @@ def _is_login_form(html: str) -> bool:
     )
 
 
+def _visible_text_lower(html: str) -> str:
+    """Vrátí viditelný text HTML bez obsahu <script>/<style> pro detekci chyb."""
+    cleaned = _SCRIPT_STYLE_RE.sub(" ", html or "")
+    try:
+        soup = BeautifulSoup(cleaned, "html.parser")
+        get_text = getattr(soup, "get_text", None)
+        if callable(get_text):
+            return str(get_text(" ", strip=True)).lower()
+    except Exception:  # noqa: BLE001
+        pass
+    return _HTML_TAG_RE.sub(" ", cleaned).lower()
+
+
+def _looks_like_invalid_credentials_html(html: str) -> bool:
+    """True, pokud HTML je znovu login formulář nebo nese viditelnou chybu hesla."""
+    if _is_login_form(html):
+        return True
+    visible = _visible_text_lower(html)
+    return any(marker in visible for marker in _INVALID_CRED_MARKERS)
+
+
 def _is_generic_portal_page(info: dict[str, Any]) -> bool:
     """True pro obecnou HTML stránku portálu bez formuláře a bez nápovědy
     k výběru účtu - přechodná nedostupnost API, ne mezikrok (issue #37)."""
     return (
         not info.get("forms")
-        and not info.get("headings")
+        and not info.get("heading_count")
         and not info.get("account_selection_hints")
     )
 
 
 def _log_unexpected_page(step: str, url: str, status: int, html: str) -> dict[str, Any]:
-    """Zaloguje popis neočekávané stránky (WARNING struktura, DEBUG náhled textu)."""
+    """Zaloguje bezpečnou strukturu neočekávané stránky bez osobních údajů."""
     info = _describe_page(url, status, html)
-    preview = info.pop("_text_preview")
     _LOGGER.warning(
         "ČEZ %s: neočekávaná stránka po přihlášení (možná výběr účtu, issue #37). "
         "Pošlete prosím tento řádek do issue: %s",
         step,
         json.dumps(info, ensure_ascii=False),
     )
-    _LOGGER.debug("ČEZ %s: náhled textu stránky (maskováno): %s", step, preview)
     return info
 
 
@@ -308,9 +336,11 @@ class _InvalidJsonResponse(CezApiError):
         self.url = _safe_endpoint(url)
         self.status = status
         self.content_type = content_type
+        preview_lower = preview.lower().lstrip()
         self._looks_like_portal_html = (
             "text/html" in content_type.lower()
-            or preview.lower().lstrip().startswith("<html")
+            or preview_lower.startswith("<html")
+            or preview_lower.startswith("<!doctype")
         )
         safe_preview = "<redacted>" if redact_body else _safe_error_preview(preview, 200)
         self.preview = safe_preview
@@ -336,7 +366,7 @@ def _response_diagnostics(
         parsed = urllib.parse.urlparse(url)
         return {
             "host": parsed.hostname,
-            "path": parsed.path,
+            "path": _safe_path(parsed.path),
             "query_keys": sorted(urllib.parse.parse_qs(parsed.query).keys()),
         }
 
@@ -367,11 +397,37 @@ _LONG_NUMERIC_SEGMENT_RE = re.compile(r"/\d{8,}(?=/|$)")
 def _safe_endpoint(url: str) -> str:
     """Vrátí host, cestu a názvy query parametrů bez jejich hodnot a citlivých ID."""
     parsed = urllib.parse.urlparse(url)
-    safe_path = _SENSITIVE_PATH_RE.sub(r"\1<redacted>", parsed.path)
-    safe_path = _LONG_NUMERIC_SEGMENT_RE.sub("/<redacted>", safe_path)
+    safe_path = _safe_path(parsed.path)
     query_keys = sorted(urllib.parse.parse_qs(parsed.query).keys())
     query = f"?keys={','.join(query_keys)}" if query_keys else ""
     return f"{parsed.hostname}{safe_path}{query}"
+
+
+def _resolve_redirect_url(base_url: str, location: str) -> str:
+    """Vyhodnotí hlavičku Location (relativní i absolutní, zachová cda://)."""
+    loc = str(location or "").strip()
+    if not loc:
+        return ""
+    if loc.startswith("cda://"):
+        return loc
+    return urllib.parse.urljoin(base_url, loc)
+
+
+def _extract_portal_token(data: Any, context: str) -> str:
+    """Bezpečně vytáhne portálový API token; při chybě zaloguje jen názvy klíčů."""
+    if isinstance(data, str) and data.strip():
+        return data.strip()
+    if isinstance(data, dict):
+        token = data.get("data") or data.get("token")
+        if isinstance(token, str) and token.strip():
+            return token.strip()
+        keys_desc = sorted(str(k) for k in data.keys())
+        raise CezAuthError(
+            f"ČEZ {context} nevrátil platný API token (typ=dict, klíče={keys_desc})."
+        )
+    raise CezAuthError(
+        f"ČEZ {context} nevrátil platný API token (typ={type(data).__name__})."
+    )
 
 
 def _safe_error_preview(text: str, limit: int = 200) -> str:
@@ -416,6 +472,7 @@ class CezDistribuceApiClient:
         portal_environment: tuple[str, str] | None = None,
         ssl_context: Any = None,
         retry_delays: tuple[float, ...] = DEFAULT_RETRY_DELAYS,
+        session_factory: Callable[..., aiohttp.ClientSession] | None = None,
     ) -> None:
         self._username = username
         self._password = password
@@ -423,6 +480,7 @@ class CezDistribuceApiClient:
         self._client_id = client_id
         self._ssl_context = ssl_context
         self._retry_delays = tuple(retry_delays)
+        self._session_factory = session_factory
 
         # Výběr prostředí portálu (environmentId, partnerId), issue #37.
         # Předvolba z config entry; při každém (re)loginu se vybere znovu.
@@ -466,6 +524,8 @@ class CezDistribuceApiClient:
         self._pnd_portal_logged_in = False
         self._pnd_portal_login_lock = asyncio.Lock()
         self._pnd_portal_generation = 0
+        self._pnd_portal_login_seq = 0
+        self._pnd_portal_last_invalid_err: CezInvalidCredentialsError | None = None
 
         # Tokeny pro ČEZ API
         self._api_token: str | None = None
@@ -475,61 +535,66 @@ class CezDistribuceApiClient:
         # požadavcích (např. get_readings + get_signals přes asyncio.gather).
         self._login_lock = asyncio.Lock()
         self._auth_generation = 0
+        self._auth_login_seq = 0
+        self._auth_last_invalid_err: CezInvalidCredentialsError | None = None
         self._anon_login_lock = asyncio.Lock()
         self._anon_generation = 0
         self._mepas_login_lock = asyncio.Lock()
         self._mepas_generation = 0
+        self._mepas_login_seq = 0
+        self._mepas_last_invalid_err: CezInvalidCredentialsError | None = None
 
         # MEPAS/AWS Gateway (appka Proud) - hodinová/15min spotřeba.
         # Token má krátkou platnost (JWT s 'exp' / 'expires_in'); hlídáme ji
         # proaktivně i s fallbackem na re-login při HTTP 401/403.
         self._mepas_access_token: str | None = None
         self._mepas_token_expires_at: float | None = None
+        self._mepas_token_obtained_at: float | None = None
         self._mepas_installation_id = uuid.uuid4().hex[:16]
 
     def _make_connector(self) -> Any:
-        """Vytvoří TCPConnector se sdíleným SSL kontextem HA (bez blokujícího
-        načítání CA certifikátů v event loopu), pokud je k dispozici."""
+        """Vytvoří TCPConnector se sdíleným SSL kontextem (jen mimo HA session_factory)."""
         if self._ssl_context is not None and hasattr(aiohttp, "TCPConnector"):
             return aiohttp.TCPConnector(ssl=self._ssl_context)
         return None
+
+    def _create_session(self, **kwargs: Any) -> aiohttp.ClientSession:
+        """Vytvoří aiohttp session přes HA `session_factory` nebo standalone fallback."""
+        if self._session_factory is not None:
+            return self._session_factory(**kwargs)
+        if (connector := self._make_connector()) is not None:
+            kwargs["connector"] = connector
+        return aiohttp.ClientSession(**kwargs)
 
     def _get_auth_session(self) -> aiohttp.ClientSession:
         """Znovupoužitá session pro autentizovaný portál (velké hlavičky CAS/SAP)."""
         if self._auth_session is None or self._auth_session.closed:
             kwargs: dict[str, Any] = {
                 "cookie_jar": self._auth_cookie_jar,
-                "max_line_size": 8190 * 4,
-                "max_field_size": 8190 * 4,
                 "timeout": REQUEST_TIMEOUT,
             }
-            if (connector := self._make_connector()) is not None:
-                kwargs["connector"] = connector
-            self._auth_session = aiohttp.ClientSession(**kwargs)
+            if self._session_factory is None:
+                kwargs["max_line_size"] = STANDALONE_MAX_HEADER_SIZE
+                kwargs["max_field_size"] = STANDALONE_MAX_HEADER_SIZE
+            self._auth_session = self._create_session(**kwargs)
         return self._auth_session
 
     def _get_anon_session(self) -> aiohttp.ClientSession:
         """Znovupoužitá session pro anonymní portálové dotazy."""
         if self._anon_session is None or self._anon_session.closed:
-            kwargs: dict[str, Any] = {
-                "cookie_jar": self._anon_cookie_jar,
-                "timeout": REQUEST_TIMEOUT,
-            }
-            if (connector := self._make_connector()) is not None:
-                kwargs["connector"] = connector
-            self._anon_session = aiohttp.ClientSession(**kwargs)
+            self._anon_session = self._create_session(
+                cookie_jar=self._anon_cookie_jar,
+                timeout=REQUEST_TIMEOUT,
+            )
         return self._anon_session
 
     def _get_mepas_session(self) -> aiohttp.ClientSession:
         """Znovupoužitá session pro MEPAS / AWS Gateway (keep-alive přes více oken)."""
         if self._mepas_session is None or self._mepas_session.closed:
-            kwargs: dict[str, Any] = {
-                "cookie_jar": aiohttp.DummyCookieJar(),
-                "timeout": REQUEST_TIMEOUT,
-            }
-            if (connector := self._make_connector()) is not None:
-                kwargs["connector"] = connector
-            self._mepas_session = aiohttp.ClientSession(**kwargs)
+            self._mepas_session = self._create_session(
+                cookie_jar=aiohttp.DummyCookieJar(),
+                timeout=REQUEST_TIMEOUT,
+            )
         return self._mepas_session
 
     async def _sleep_retry(self, retry_index: int) -> None:
@@ -545,18 +610,34 @@ class CezDistribuceApiClient:
         if self._pnd_portal_session is None or self._pnd_portal_session.closed:
             kwargs: dict[str, Any] = {
                 "cookie_jar": self._pnd_portal_cookie_jar,
-                "max_line_size": 8190 * 4,
-                "max_field_size": 8190 * 4,
                 "timeout": REQUEST_TIMEOUT,
-                "headers": {"User-Agent": PND_PORTAL_USER_AGENT},
             }
-            if (connector := self._make_connector()) is not None:
-                kwargs["connector"] = connector
-            self._pnd_portal_session = aiohttp.ClientSession(**kwargs)
+            if self._session_factory is None:
+                kwargs["max_line_size"] = STANDALONE_MAX_HEADER_SIZE
+                kwargs["max_field_size"] = STANDALONE_MAX_HEADER_SIZE
+            self._pnd_portal_session = self._create_session(**kwargs)
         return self._pnd_portal_session
 
+    async def _release_session(self, session: Any) -> None:
+        """Uvolní HTTP session bez uzavření sdíleného HA connectoru.
+
+        Session vytvořené přes HA `async_create_clientsession(..., auto_cleanup=False)`
+        sdílejí globální TCPConnector Home Assistantu; volání `session.close()` by
+        ho zavřelo pro celý HA a vyvolalo varování frame helperu. Proto se u nich
+        volá výhradně `session.detach()` a `await session.close()` jen pro standalone
+        `aiohttp.ClientSession`.
+        """
+        if session is None or getattr(session, "closed", False):
+            return
+        if self._session_factory is not None:
+            detach = getattr(session, "detach", None)
+            if callable(detach):
+                detach()
+                return
+        await session.close()
+
     async def async_close(self) -> None:
-        """Zavře všechny interní HTTP sessions klienta."""
+        """Bezpečně uvolní všechny interní HTTP sessions klienta."""
         for attr in (
             "_auth_session",
             "_anon_session",
@@ -564,8 +645,7 @@ class CezDistribuceApiClient:
             "_pnd_portal_session",
         ):
             session = getattr(self, attr)
-            if session is not None and not session.closed:
-                await session.close()
+            await self._release_session(session)
             setattr(self, attr, None)
 
     async def __aenter__(self) -> CezDistribuceApiClient:
@@ -597,6 +677,7 @@ class CezDistribuceApiClient:
         # přihlašovací formulář a přesměruje rovnou na portál, čímž zmizí
         # pole 'execution' a login selže (viz issue #21).
         self._auth_cookie_jar.clear()
+        self._api_token = None
 
         auth_session = self._get_auth_session()
 
@@ -605,14 +686,20 @@ class CezDistribuceApiClient:
         # je pak ta login URL, na kterou míří POST v kroku 2.
         _LOGGER.debug("CAS authorize požadavek: endpoint=%s", _safe_endpoint(self._authorize_url))
         async with auth_session.get(self._authorize_url) as resp:
+            auth_get_status = resp.status
             login_url = str(resp.url)
             html = await resp.text()
             _LOGGER.debug(
                 "CAS authorize odpověď: HTTP=%d endpoint=%s content_type=%s redirects=%d",
-                resp.status,
+                auth_get_status,
                 _safe_endpoint(login_url),
                 resp.headers.get("Content-Type", "neznámý"),
                 len(resp.history),
+            )
+        if auth_get_status >= 400:
+            raise CezApiError(
+                f"CAS authorize vrátil HTTP {auth_get_status} na {_safe_endpoint(login_url)}",
+                status_code=auth_get_status,
             )
         if "/cas/login" not in login_url:
             raise CezAuthError(
@@ -648,7 +735,7 @@ class CezDistribuceApiClient:
                 "Login POST skončil: HTTP %s, host=%s, path=%s, code=%s, redirectů=%d",
                 resp.status,
                 resp.url.host,
-                resp.url.path,
+                _safe_path(resp.url.path),
                 landed_with_code,
                 len(resp.history),
             )
@@ -658,15 +745,9 @@ class CezDistribuceApiClient:
                 )
             else:
                 html = await resp.text()
-                html_lower = html.lower()
-                if any(
-                    marker in html_lower
-                    for marker in ("nesprávné", "neplatné", "chybné", "incorrect")
-                ):
-                    raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
-                if not landed_on_portal and _is_login_form(html):
-                    # CAS vrátil znovu přihlašovací formulář = údaje
-                    # neprošly, jen s jinou hláškou než "Nesprávné".
+                if not landed_on_portal and _looks_like_invalid_credentials_html(html):
+                    # CAS vrátil znovu přihlašovací formulář nebo chybovou
+                    # hlášku = přihlašovací údaje neprošly.
                     raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
                 if resp.status not in (200, 302):
                     _log_unexpected_page("login POST", str(resp.url), resp.status, html)
@@ -698,7 +779,6 @@ class CezDistribuceApiClient:
                         # Obecná stránka portálu bez formuláře = API je
                         # dočasně nedostupné (noční údržba), ne výběr
                         # účtu. Nežádat uživatele o hlášení do issue.
-                        page.pop("_text_preview", None)
                         _LOGGER.debug(
                             "ČEZ token/get vrátil obecnou stránku portálu: %s",
                             json.dumps(page, ensure_ascii=False),
@@ -714,7 +794,7 @@ class CezDistribuceApiClient:
                         "Pravděpodobně je vyžadován mezikrok, např. výběr účtu."
                     ) from err
                 raise
-            self._api_token = data if isinstance(data, str) else data.get("data") or data.get("token")
+            self._api_token = _extract_portal_token(data, "token/get")
 
         # Krok 3b – mezikroky landing stránky (výběr prostředí, issue #37)
         await self._complete_landing_checks(auth_session)
@@ -725,12 +805,25 @@ class CezDistribuceApiClient:
 
     async def _ensure_auth_login(self, *, failed_generation: int | None = None) -> None:
         """Zajistí platné přihlášení k portálu bezpečně vůči souběžným požadavkům."""
+        seq_before = self._auth_login_seq
         async with self._login_lock:
             if failed_generation is None and self._api_token:
                 return
             if failed_generation is not None and self._auth_generation != failed_generation:
                 return
-            await self.login()
+            if (
+                self._auth_login_seq != seq_before
+                and self._auth_last_invalid_err is not None
+            ):
+                raise self._auth_last_invalid_err
+            try:
+                await self.login()
+            except CezInvalidCredentialsError as err:
+                self._auth_last_invalid_err = err
+                self._auth_login_seq += 1
+                raise
+            self._auth_last_invalid_err = None
+            self._auth_login_seq += 1
 
     async def _ensure_auth_relogin(self, failed_generation: int) -> None:
         """Provede re-login nejvýše jednou pro danou generaci tokenu."""
@@ -748,11 +841,7 @@ class CezDistribuceApiClient:
             token_url = f"{self._base_url}/anonymous/rest-auth-api?path=/token/get"
             async with anon_session.get(token_url) as resp:
                 data = await self._read_json_response(resp, token_url, redact_body=True)
-                self._anon_api_token = (
-                    data
-                    if isinstance(data, str)
-                    else data.get("data") or data.get("token")
-                )
+                self._anon_api_token = _extract_portal_token(data, "anonymous/token/get")
             self._anon_cookies = self._anon_cookie_jar
             self._anon_generation += 1
 
@@ -1008,19 +1097,20 @@ class CezDistribuceApiClient:
             f"&scope={MEPAS_SCOPE}"
         )
 
-        mepas_login_kwargs: dict[str, Any] = {
-            "cookie_jar": aiohttp.CookieJar(),
-            "timeout": REQUEST_TIMEOUT,
-        }
-        if (connector := self._make_connector()) is not None:
-            mepas_login_kwargs["connector"] = connector
-        async with aiohttp.ClientSession(**mepas_login_kwargs) as s:
+        s = self._create_session(
+            cookie_jar=aiohttp.CookieJar(),
+            timeout=REQUEST_TIMEOUT,
+        )
+        try:
             async with s.get(authorize_url, allow_redirects=False) as resp:
                 if resp.status not in (301, 302, 303, 307, 308):
                     raise CezAuthError(
                         f"MEPAS authorize neočekávaný HTTP {resp.status}"
                     )
-                login_url = resp.headers.get("Location", "")
+                login_url = _resolve_redirect_url(
+                    str(getattr(resp, "url", "") or authorize_url),
+                    resp.headers.get("Location", ""),
+                )
 
             if "/cas/login" not in login_url:
                 raise CezAuthError(
@@ -1028,7 +1118,13 @@ class CezDistribuceApiClient:
                 )
 
             async with s.get(login_url) as resp:
+                login_get_status = getattr(resp, "status", 200)
                 html = await resp.text()
+            if isinstance(login_get_status, int) and login_get_status >= 400:
+                raise CezApiError(
+                    f"MEPAS login GET vrátil HTTP {login_get_status} na {_safe_endpoint(login_url)}",
+                    status_code=login_get_status,
+                )
             soup = BeautifulSoup(html, "html.parser")
             execution_input = soup.find("input", {"name": "execution"})
             if not execution_input:
@@ -1048,32 +1144,32 @@ class CezDistribuceApiClient:
             ) as resp:
                 if resp.status not in (301, 302, 303, 307, 308):
                     text = await resp.text()
-                    text_lower = text.lower()
-                    if _is_login_form(text) or any(
-                        marker in text_lower
-                        for marker in ("nesprávné", "neplatné", "chybné", "incorrect")
-                    ):
+                    if _looks_like_invalid_credentials_html(text):
                         raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
                     _log_unexpected_page("MEPAS login POST", str(resp.url), resp.status, text)
                     raise CezAuthError(f"MEPAS přihlášení selhalo, HTTP {resp.status}.")
-                next_url = resp.headers.get("Location", "")
+                next_url = _resolve_redirect_url(
+                    str(getattr(resp, "url", "") or login_url),
+                    resp.headers.get("Location", ""),
+                )
 
             # Následuj řetěz přesměrování (ticket -> zpět na oidc/authorize),
             # dokud nedostaneme přesměrování na cda://validation/?code=...
             for _ in range(5):
                 if next_url.startswith("cda://"):
                     break
+                if not next_url:
+                    raise CezAuthError("MEPAS: chybí hlavička Location v přesměrování.")
                 async with s.get(next_url, allow_redirects=False) as resp:
                     if resp.status not in (301, 302, 303, 307, 308):
                         text = await resp.text()
-                        text_lower = text.lower()
-                        if _is_login_form(text) or any(
-                            marker in text_lower
-                            for marker in ("nesprávné", "neplatné", "chybné", "incorrect")
-                        ):
+                        if _looks_like_invalid_credentials_html(text):
                             raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
                         raise CezAuthError(f"MEPAS: neočekávaný krok, HTTP {resp.status}.")
-                    next_url = resp.headers.get("Location", "")
+                    next_url = _resolve_redirect_url(
+                        str(getattr(resp, "url", "") or next_url),
+                        resp.headers.get("Location", ""),
+                    )
 
             if not next_url.startswith("cda://"):
                 raise CezAuthError(
@@ -1110,6 +1206,8 @@ class CezDistribuceApiClient:
                 data = await self._read_json_response(
                     resp, MEPAS_TOKEN_URL, redact_body=True
                 )
+        finally:
+            await self._release_session(s)
 
         token_body = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else (data if isinstance(data, dict) else {})
         self._mepas_access_token = (
@@ -1144,6 +1242,7 @@ class CezDistribuceApiClient:
             self._mepas_token_expires_at = None
 
         self._mepas_generation += 1
+        self._mepas_token_obtained_at = time.monotonic()
         _LOGGER.debug(
             "MEPAS přihlášení OK (platnost sledována=%s).",
             self._mepas_token_expires_at is not None,
@@ -1159,14 +1258,30 @@ class CezDistribuceApiClient:
 
     async def _ensure_mepas_token(self, *, failed_generation: int | None = None) -> None:
         """Získá nebo obnoví MEPAS token bezpečně vůči souběžným požadavkům."""
+        seq_before = self._mepas_login_seq
         async with self._mepas_login_lock:
             if failed_generation is None and self._mepas_token_valid():
                 return
             if failed_generation is not None and self._mepas_generation != failed_generation:
                 return
+            if (
+                self._mepas_login_seq != seq_before
+                and self._mepas_last_invalid_err is not None
+            ):
+                raise self._mepas_last_invalid_err
             self._mepas_access_token = None
             self._mepas_token_expires_at = None
-            await self.login_mepas()
+            self._mepas_token_obtained_at = None
+            try:
+                await self.login_mepas()
+            except CezInvalidCredentialsError as err:
+                self._mepas_last_invalid_err = err
+                self._mepas_login_seq += 1
+                raise
+            if self._mepas_access_token and self._mepas_token_obtained_at is None:
+                self._mepas_token_obtained_at = time.monotonic()
+            self._mepas_last_invalid_err = None
+            self._mepas_login_seq += 1
 
     def _mepas_headers(self, *, is_post: bool = False) -> dict[str, str]:
         headers = {
@@ -1255,6 +1370,21 @@ class CezDistribuceApiClient:
                 # expirovaného tokenu (viz issue #24).
                 last_status, last_body = status, text
                 auth_attempt += 1
+                token_is_fresh = (
+                    self._mepas_token_obtained_at is not None
+                    and (time.monotonic() - self._mepas_token_obtained_at)
+                    < MEPAS_FRESH_TOKEN_403_SKIP_SECONDS
+                )
+                if status == 403 and token_is_fresh:
+                    # Čerstvý token vrátil 403 -> nedostatečná oprávnění na AWS Gateway,
+                    # nemá smysl ihned znovu volat login_mepas() ani token mazat.
+                    _LOGGER.debug(
+                        "MEPAS vrátil HTTP 403 s čerstvým tokenem pro %s; "
+                        "přeskakuji zbytečný re-login: %s",
+                        _safe_endpoint(url),
+                        _safe_error_preview(text, 200),
+                    )
+                    break
                 _LOGGER.debug(
                     "MEPAS token zřejmě expiroval nebo přístup zamítnut (HTTP %s), "
                     "obnovuji... (pokus %d): %s",
@@ -1265,8 +1395,10 @@ class CezDistribuceApiClient:
                 if auth_attempt < LOGIN_RETRIES:
                     await self._ensure_mepas_token(failed_generation=token_gen)
                     continue
-                self._mepas_access_token = None
-                self._mepas_token_expires_at = None
+                if status == 401:
+                    self._mepas_access_token = None
+                    self._mepas_token_expires_at = None
+                    self._mepas_token_obtained_at = None
                 break
 
             if status >= 400:
@@ -1370,8 +1502,7 @@ class CezDistribuceApiClient:
         diagnostics = _response_diagnostics(resp, len(text))
         if "text/html" in (resp.headers.get("Content-Type") or "").lower():
             page = _describe_page(str(resp.url), resp.status, text)
-            for key in ("title", "headings", "_text_preview"):
-                page.pop(key, None)
+            page.pop("title", None)
             for form in page["forms"]:
                 form.pop("id", None)
                 form.pop("action_path", None)
@@ -1477,10 +1608,30 @@ class CezDistribuceApiClient:
                             await self._ensure_anon_token(failed_generation=req_gen)
                         auth_attempt += 1
                         continue
-                    break
+                    raise CezApiError(
+                        f"Nepodařilo se získat data z: {_safe_endpoint(url)} (statusCode=401)",
+                        status_code=401,
+                    )
                 if status_code == 200:
                     return raw.get("data", raw)
-                break
+                if (
+                    status_code in TRANSIENT_HTTP_STATUSES
+                    and transient_attempt < len(self._retry_delays)
+                ):
+                    _LOGGER.debug(
+                        "ČEZ API vrátil dočasný statusCode=%s pro %s, opakuji (%d/%d).",
+                        status_code,
+                        _safe_endpoint(url),
+                        transient_attempt + 1,
+                        len(self._retry_delays),
+                    )
+                    await self._sleep_retry(transient_attempt)
+                    transient_attempt += 1
+                    continue
+                raise CezApiError(
+                    f"Nepodařilo se získat data z: {_safe_endpoint(url)} (statusCode={status_code})",
+                    status_code=status_code if isinstance(status_code, int) else None,
+                )
             else:
                 return raw.get("data", raw) if isinstance(raw, dict) and "data" in raw else raw
 
@@ -1591,7 +1742,10 @@ class CezDistribuceApiClient:
         self._pnd_portal_logged_in = False
 
         s = self._get_pnd_portal_session()
-        async with s.get(PND_PORTAL_LOGIN_URL, allow_redirects=True) as resp:
+        pnd_headers = {"User-Agent": PND_PORTAL_USER_AGENT}
+        async with s.get(
+            PND_PORTAL_LOGIN_URL, headers=pnd_headers, allow_redirects=True
+        ) as resp:
             status = resp.status
             final_url = str(resp.url)
             html = await resp.text()
@@ -1617,19 +1771,22 @@ class CezDistribuceApiClient:
 
         form_data: dict[str, str] = {}
         for input_elem in form.find_all("input"):
+            input_type = str(input_elem.get("type") or "").strip().lower()
+            if input_type in ("submit", "button", "reset", "checkbox", "radio", "image"):
+                continue
             name = input_elem.get("name")
             if name:
                 form_data[str(name)] = str(input_elem.get("value", ""))
         form_data["username"] = self._username
         form_data["password"] = self._password
-        form_data.setdefault("_eventId", "submit")
+        form_data["_eventId"] = "submit"
         form_data.setdefault("geolocation", "")
 
         action_url = urllib.parse.urljoin(final_url, form.get("action") or final_url)
         async with s.post(
             action_url,
             data=form_data,
-            headers={"Referer": final_url},
+            headers={"Referer": final_url, "User-Agent": PND_PORTAL_USER_AGENT},
             allow_redirects=True,
         ) as resp:
             post_status = resp.status
@@ -1637,13 +1794,10 @@ class CezDistribuceApiClient:
             post_html = await resp.text()
 
         parsed_post = urllib.parse.urlparse(post_url)
-        post_lower = post_html.lower()
-        if any(
-            marker in post_lower
-            for marker in ("nesprávné", "neplatné", "chybné", "incorrect")
+        if (
+            parsed_post.hostname != self._pnd_portal_host
+            and _looks_like_invalid_credentials_html(post_html)
         ):
-            raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
-        if parsed_post.hostname != self._pnd_portal_host and _is_login_form(post_html):
             raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
         if (
             post_status >= 400
@@ -1664,6 +1818,7 @@ class CezDistribuceApiClient:
         self, *, failed_generation: int | None = None
     ) -> None:
         """Zajistí platné přihlášení do PND portálu bezpečně vůči souběžným voláním."""
+        seq_before = self._pnd_portal_login_seq
         async with self._pnd_portal_login_lock:
             if failed_generation is None and self._pnd_portal_logged_in:
                 return
@@ -1672,7 +1827,19 @@ class CezDistribuceApiClient:
                 and self._pnd_portal_generation != failed_generation
             ):
                 return
-            await self.login_pnd_portal()
+            if (
+                self._pnd_portal_login_seq != seq_before
+                and self._pnd_portal_last_invalid_err is not None
+            ):
+                raise self._pnd_portal_last_invalid_err
+            try:
+                await self.login_pnd_portal()
+            except CezInvalidCredentialsError as err:
+                self._pnd_portal_last_invalid_err = err
+                self._pnd_portal_login_seq += 1
+                raise
+            self._pnd_portal_last_invalid_err = None
+            self._pnd_portal_login_seq += 1
 
     async def _pnd_portal_request(
         self,
@@ -1691,16 +1858,22 @@ class CezDistribuceApiClient:
 
             req_gen = self._pnd_portal_generation
             s = self._get_pnd_portal_session()
+            pnd_headers = {"User-Agent": PND_PORTAL_USER_AGENT}
             try:
                 if method == "GET":
-                    async with s.get(url, allow_redirects=True) as resp:
+                    async with s.get(
+                        url, headers=pnd_headers, allow_redirects=True
+                    ) as resp:
                         text = await resp.text()
                         status = resp.status
                         final_url = str(resp.url)
                         content_type = resp.headers.get("Content-Type", "")
                 else:
                     async with s.post(
-                        url, json=json_body or {}, allow_redirects=True
+                        url,
+                        json=json_body or {},
+                        headers=pnd_headers,
+                        allow_redirects=True,
                     ) as resp:
                         text = await resp.text()
                         status = resp.status

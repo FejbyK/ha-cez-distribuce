@@ -23,7 +23,7 @@ Použití:
   CEZ_USER='login' CEZ_PASS='heslo' python3 scripts/test_pnd_consumption.py
 
   # Konkrétní odběrné místo, HDO signál a vlastní ceny VT/NT
-  python3 scripts/test_pnd_consumption.py --ean 859182400708532693 --hdo-signal a3b7dp01 --price-vt 5.20 --price-nt 2.80
+  python3 scripts/test_pnd_consumption.py --ean 859182400100000000 --hdo-signal a3b7dp01 --price-vt 5.20 --price-nt 2.80
 
   # Porovnání 15min (03) vs. hodinového profilu (05) vedle sebe
   python3 scripts/test_pnd_consumption.py --assembly 03,05

@@ -9,7 +9,11 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.core import callback
-from homeassistant.data_entry_flow import AbortFlow, FlowResult
+from homeassistant.data_entry_flow import AbortFlow
+try:
+    from homeassistant.config_entries import ConfigFlowResult
+except ImportError:  # unit testy / starší stuby
+    from homeassistant.data_entry_flow import FlowResult as ConfigFlowResult  # type: ignore[assignment]
 from homeassistant.util import dt as dt_util
 
 from homeassistant.helpers.selector import (
@@ -23,6 +27,11 @@ try:
     from homeassistant.data_entry_flow import section as flow_section
 except ImportError:
     flow_section = None  # type: ignore[assignment]
+
+try:
+    from homeassistant.helpers.aiohttp_client import async_create_clientsession
+except ImportError:
+    async_create_clientsession = None  # type: ignore[assignment]
 
 try:
     from homeassistant.util.ssl import get_default_context
@@ -50,6 +59,8 @@ from .const import (
     CONF_OM_TYPE,
     CONF_PARTNER,
     CONF_PASSWORD,
+    CONF_PND_DEVICE_SET_ID,
+    CONF_PND_ELECTROMETER_ID,
     CONF_PORTAL_ENVIRONMENT,
     CONF_PORTAL_PARTNER,
     CONF_PRICE_NT,
@@ -85,7 +96,7 @@ from .pricing import (
 _LOGGER = logging.getLogger(__name__)
 
 USERNAME_SELECTOR = TextSelector(
-    TextSelectorConfig(type=TextSelectorType.EMAIL, autocomplete="username")
+    TextSelectorConfig(type=TextSelectorType.TEXT, autocomplete="username")
 )
 PASSWORD_SELECTOR = TextSelector(
     TextSelectorConfig(
@@ -201,6 +212,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._hdo_signals: list[str] = []
         self._signals_data: Any = None
         self._signals_loaded: bool = False
+        self._signals_load_failed: bool = False
 
     @staticmethod
     @callback
@@ -233,14 +245,31 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             _LOGGER.exception("Neočekávaná chyba při přihlašování", exc_info=err)
         return "cannot_connect"
 
-    def _create_client(self) -> CezDistribuceApiClient:
-        """Vytvoří nového API klienta s sdíleným SSL kontextem HA."""
-        ssl_context = get_default_context() if get_default_context is not None else None
-        return CezDistribuceApiClient(
-            username=self._username,
-            password=self._password,
-            ssl_context=ssl_context,
+    def _create_client(
+        self,
+        *,
+        username: str | None = None,
+        password: str | None = None,
+    ) -> CezDistribuceApiClient:
+        """Vytvoří nového API klienta sdílejícího HA aiohttp connector (nebo SSL fallback)."""
+        session_factory = (
+            (lambda **kw: async_create_clientsession(self.hass, auto_cleanup=False, **kw))
+            if callable(async_create_clientsession) and getattr(self, "hass", None) is not None
+            else None
         )
+        ssl_context = (
+            get_default_context()
+            if session_factory is None and get_default_context is not None
+            else None
+        )
+        client_kwargs: dict[str, Any] = {
+            "username": self._username if username is None else username,
+            "password": self._password if password is None else password,
+            "ssl_context": ssl_context,
+        }
+        if session_factory is not None:
+            client_kwargs["session_factory"] = session_factory
+        return CezDistribuceApiClient(**client_kwargs)
 
     async def _async_abort_if_selected_configured(self) -> None:
         """Nastaví unique_id podle EAN a okamžitě ukončí flow, pokud už existuje."""
@@ -249,6 +278,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def _async_load_hdo_signals(self, client: CezDistribuceApiClient) -> None:
         """Načte HDO signály pro vybrané spotřební OM v rámci aktivní session."""
+        self._signals_load_failed = False
         try:
             if self._selected_environment:
                 await client.select_environment(*self._selected_environment)
@@ -264,6 +294,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 len(self._hdo_signals),
             )
         except Exception:
+            self._signals_load_failed = True
             _LOGGER.exception("Nepodařilo se načíst HDO signály.")
         finally:
             self._signals_loaded = True
@@ -274,7 +305,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Zadání přihlašovacích údajů."""
         errors: dict[str, str] = {}
 
@@ -284,6 +315,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._signals_data = None
             self._hdo_signals = []
             self._signals_loaded = False
+            self._signals_load_failed = False
 
             try:
                 async with self._create_client() as client:
@@ -312,7 +344,10 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if not self._supply_points:
                     errors["base"] = "no_supply_points"
                 elif len(self._supply_points) == 1:
-                    return await self.async_step_select_hdo_signal()
+                    if self._signals_load_failed:
+                        errors["base"] = "hdo_load_failed"
+                    else:
+                        return await self.async_step_select_hdo_signal()
                 else:
                     return await self.async_step_select_supply_point()
 
@@ -327,9 +362,13 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     # ------------------------------------------------------------------
 
     async def async_step_select_supply_point(
-        self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+        self,
+        user_input: dict[str, Any] | None = None,
+        *,
+        errors: dict[str, str] | None = None,
+    ) -> ConfigFlowResult:
         """Výběr odběrného místa."""
+        form_errors = dict(errors or {})
         if user_input is not None:
             selected_ean = user_input[CONF_EAN]
             point = next(
@@ -341,6 +380,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self._signals_data = None
                 self._hdo_signals = []
                 self._signals_loaded = False
+                self._signals_load_failed = False
                 return await self.async_step_select_hdo_signal()
 
         show_environment = (
@@ -355,6 +395,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="select_supply_point",
             data_schema=vol.Schema({vol.Required(CONF_EAN): vol.In(options)}),
+            errors=form_errors,
         )
 
     # ------------------------------------------------------------------
@@ -363,7 +404,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_select_hdo_signal(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Výběr kódu HDO signálu se spínacími časy, cen a funkcí integrace."""
         errors: dict[str, str] = {}
 
@@ -387,6 +428,18 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except Exception:
                 _LOGGER.exception("Nepodařilo se načíst HDO signály.")
                 self._signals_loaded = True
+                self._signals_load_failed = True
+
+        if self._signals_load_failed and not self._hdo_signals:
+            if len(self._supply_points) > 1:
+                return await self.async_step_select_supply_point(
+                    errors={"base": "hdo_load_failed"}
+                )
+            return self.async_show_form(
+                step_id="user",
+                data_schema=STEP_USER_DATA_SCHEMA,
+                errors={"base": "hdo_load_failed"},
+            )
 
         # Jednotarifní OM bez HDO signálů -> výběr funkcí a ceny VT
         if not self._hdo_signals:
@@ -448,7 +501,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_configure_features(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Výběr aktivních funkcí pro jednotarifní nebo výrobní (FVE) odběrné místo."""
         errors: dict[str, str] = {}
         is_production = (
@@ -516,22 +569,20 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     # Reauth (změněné heslo) a reconfigure (údaje, prostředí portálu)
     # ------------------------------------------------------------------
 
-    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> FlowResult:
+    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
         """Spustí HA, když portál odmítne uložené heslo."""
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Zadání nového hesla ke stávajícímu účtu."""
         entry = self._get_reauth_entry()
         errors: dict[str, str] = {}
         if user_input is not None:
-            ssl_context = get_default_context() if get_default_context is not None else None
-            async with CezDistribuceApiClient(
+            async with self._create_client(
                 username=entry.data[CONF_USERNAME],
                 password=user_input[CONF_PASSWORD],
-                ssl_context=ssl_context,
             ) as client:
                 try:
                     await client.login()
@@ -550,7 +601,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Změna přihlašovacích údajů a znovu dohledání prostředí portálu.
 
         Odběrné místo (EAN) se nemění - je na něm unique_id entry, entity
@@ -564,37 +615,78 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_PASSWORD: user_input[CONF_PASSWORD],
             }
             environment = None
-            ssl_context = get_default_context() if get_default_context is not None else None
-            async with CezDistribuceApiClient(
+            clear_environment = False
+            clear_pnd_ids = False
+            async with self._create_client(
                 username=user_input[CONF_USERNAME],
                 password=user_input[CONF_PASSWORD],
-                ssl_context=ssl_context,
             ) as client:
                 try:
                     await client.login()
+                    points: list[dict[str, Any]] = []
+                    matched_point: dict[str, Any] | None = None
                     if client.environment_options:
                         environment = await client.find_environment_for_supply_point(
                             entry.data.get("uid", ""), entry.data[CONF_EAN]
                         )
                         if environment is None:
                             errors["base"] = "supply_point_not_found"
-                    elif not any(
-                        p.get("ean") == entry.data[CONF_EAN]
-                        for p in extract_supply_points(await client.get_supply_points())
-                    ):
-                        errors["base"] = "supply_point_not_found"
+                        else:
+                            points = extract_supply_points(await client.get_supply_points())
+                            matched_point = next(
+                                (p for p in points if p.get("ean") == entry.data[CONF_EAN]),
+                                None,
+                            )
+                    else:
+                        clear_environment = bool(
+                            CONF_PORTAL_ENVIRONMENT in entry.data
+                            or CONF_PORTAL_PARTNER in entry.data
+                        )
+                        points = extract_supply_points(await client.get_supply_points())
+                        matched_point = next(
+                            (p for p in points if p.get("ean") == entry.data[CONF_EAN]),
+                            None,
+                        )
+                        if matched_point is None:
+                            errors["base"] = "supply_point_not_found"
                     if not errors:
                         # Portál může pro stejný EAN časem vrátit jiné UID
-                        # (issue #43) - překonfigurování ho rovnou obnoví.
-                        new_uid = await client.resolve_supply_point_uid(entry.data[CONF_EAN])
+                        # (issue #43) - vytáhneme jednoznačné UID přímo z už
+                        # staženého seznamu bez zbytečného druhého HTTP dotazu.
+                        matching_uids = {
+                            str(p.get("uid"))
+                            for p in points
+                            if p.get("ean") == entry.data[CONF_EAN] and p.get("uid")
+                        }
+                        new_uid = matching_uids.pop() if len(matching_uids) == 1 else None
                         if new_uid and new_uid != entry.data.get("uid"):
                             data_updates["uid"] = new_uid
+                        new_partner = (
+                            str(matched_point.get("partner") or "").strip()
+                            if isinstance(matched_point, dict)
+                            else ""
+                        )
+                        if new_partner and new_partner != entry.data.get(CONF_PARTNER):
+                            data_updates[CONF_PARTNER] = new_partner
+                            # Nový partner/účet -> vynutit znovu dohledání anlage
+                            # a vyčistit případně uložená PND ID starého účtu.
+                            data_updates[CONF_ANLAGE] = ""
+                            clear_pnd_ids = True
                 except Exception as err:  # noqa: BLE001
                     errors["base"] = self._login_error_key(err)
             if not errors:
                 if environment:
                     data_updates[CONF_PORTAL_ENVIRONMENT] = environment[0]
                     data_updates[CONF_PORTAL_PARTNER] = environment[1]
+                if clear_environment or clear_pnd_ids:
+                    merged = {**entry.data, **data_updates}
+                    if clear_environment:
+                        merged.pop(CONF_PORTAL_ENVIRONMENT, None)
+                        merged.pop(CONF_PORTAL_PARTNER, None)
+                    if clear_pnd_ids:
+                        merged.pop(CONF_PND_DEVICE_SET_ID, None)
+                        merged.pop(CONF_PND_ELECTROMETER_ID, None)
+                    return self.async_update_reload_and_abort(entry, data=merged)
                 return self.async_update_reload_and_abort(entry, data_updates=data_updates)
 
         return self.async_show_form(
@@ -625,7 +717,11 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         kombinace prostředí/partner a místa se označí, odkud pocházejí.
         """
         if len(client.environment_options) <= 1:
-            points = extract_supply_points(await client.get_supply_points())
+            points = [
+                point
+                for point in extract_supply_points(await client.get_supply_points())
+                if str(point.get("ean") or "").strip()
+            ]
             for point in points:
                 point["_portal_environment"] = client.portal_environment
             return points
@@ -648,8 +744,8 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "Config flow: prostředí %s, odběrných míst=%d.", environment[0], len(found)
             )
             for point in found:
-                ean = point.get("ean")
-                if ean and ean in seen_eans:
+                ean = str(point.get("ean") or "").strip()
+                if not ean or ean in seen_eans:
                     continue
                 seen_eans.add(ean)
                 point["_portal_environment"] = environment
@@ -660,10 +756,15 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         details = [point["ean"], point.get("typText") or point.get("typ") or "?"]
         environment = point.get("_portal_environment")
         if show_environment and environment:
-            language = "cs" if (self.hass.config.language or "").startswith("cs") else "en"
+            language = _hass_language(self.hass)
             names = PORTAL_ENVIRONMENT_NAMES[language]
             details.append(names.get(environment[0], environment[0]))
-        address = point.get("adresa", {}).get("adresaComplete") or point["ean"]
+        adresa = point.get("adresa")
+        address = (
+            adresa.get("adresaComplete")
+            if isinstance(adresa, dict)
+            else None
+        ) or point["ean"]
         return f"{address} ({', '.join(details)})"
 
     def _select_point(self, point: dict) -> None:
@@ -693,7 +794,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         price_nt: float,
         price_production: float | None = None,
         features: Mapping[str, bool] | None = None,
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Vytvoří config entry."""
         title = self._selected_title.strip() or f"ČEZ {self._selected_ean}".strip() or "ČEZ"
         _LOGGER.debug(
@@ -742,7 +843,7 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         entry = self.config_entry
         errors: dict[str, str] = {}
         lang = _hass_language(self.hass)
@@ -753,14 +854,6 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
         current_hdo = entry.options.get(
             CONF_HDO_SIGNAL, entry.data.get(CONF_HDO_SIGNAL, "")
         )
-        current_features = {
-            k: _entry_feature_enabled(entry, k, d)
-            for k, d in (
-                _PRODUCTION_FEATURE_DEFAULTS
-                if is_production
-                else _CONSUMPTION_FEATURE_DEFAULTS
-            )
-        }
         current_schedule = normalize_price_schedule(
             entry.options.get(CONF_PRICE_SCHEDULE, entry.data.get(CONF_PRICE_SCHEDULE))
         )
@@ -777,7 +870,9 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
             )
         )
 
-        coordinator = (self.hass.data.get(DOMAIN) or {}).get(entry.entry_id)
+        coordinator = getattr(entry, "runtime_data", None) or (
+            self.hass.data.get(DOMAIN) or {}
+        ).get(entry.entry_id)
         signals_data = (
             (coordinator.data or {}).get(DATA_SIGNALS)
             if (coordinator is not None and not is_production)
@@ -794,6 +889,23 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
             else ({}, "")
         )
         is_single_tariff = (not is_production) and (not signal_options) and (not current_hdo)
+        active_feature_defs = (
+            _PRODUCTION_FEATURE_DEFAULTS
+            if is_production
+            else (
+                tuple(
+                    (k, d)
+                    for k, d in _CONSUMPTION_FEATURE_DEFAULTS
+                    if k != CONF_ENABLE_HDO
+                )
+                if is_single_tariff
+                else _CONSUMPTION_FEATURE_DEFAULTS
+            )
+        )
+        current_features = {
+            k: _entry_feature_enabled(entry, k, d)
+            for k, d in active_feature_defs
+        }
 
         if user_input is not None:
             feature_inputs = _extract_feature_inputs(user_input)
@@ -802,7 +914,11 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
                 for k in current_features
             }
             raw_valid_from = user_input.get(CONF_PRICE_VALID_FROM)
-            if not _has_any_enabled_feature(resolved_features, is_production=is_production):
+            if not _has_any_enabled_feature(
+                resolved_features,
+                is_production=is_production,
+                include_hdo=not is_single_tariff,
+            ):
                 errors["base"] = "no_features_enabled"
             elif is_production:
                 new_prod = float(
@@ -872,6 +988,18 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
         )
         price_schedule_overview = f"\n\n{raw_price_overview}" if raw_price_overview else ""
 
+        def _valid_from_key() -> Any:
+            suggested = defaults.get(CONF_PRICE_VALID_FROM)
+            if suggested:
+                try:
+                    return vol.Optional(
+                        CONF_PRICE_VALID_FROM,
+                        description={"suggested_value": suggested},
+                    )
+                except TypeError:
+                    return vol.Optional(CONF_PRICE_VALID_FROM)
+            return vol.Optional(CONF_PRICE_VALID_FROM)
+
         if is_production:
             schema_fields[
                 vol.Optional(
@@ -881,10 +1009,10 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
                     ),
                 )
             ] = vol.All(vol.Coerce(float), vol.Range(min=0, max=MAX_PRICE_PER_KWH))
-            schema_fields[vol.Optional(CONF_PRICE_VALID_FROM)] = _date_field_validator()
+            schema_fields[_valid_from_key()] = _date_field_validator()
             schema_fields.update(
                 _build_features_schema_fields(
-                    _PRODUCTION_FEATURE_DEFAULTS, defaults, current_features
+                    active_feature_defs, defaults, current_features
                 )
             )
             return self.async_show_form(
@@ -916,10 +1044,10 @@ class CezOptionsFlow(config_entries.OptionsFlowWithReload):
                     CONF_PRICE_NT, default=float(defaults.get(CONF_PRICE_NT, current_nt))
                 )
             ] = vol.All(vol.Coerce(float), vol.Range(min=0, max=MAX_PRICE_PER_KWH))
-        schema_fields[vol.Optional(CONF_PRICE_VALID_FROM)] = _date_field_validator()
+        schema_fields[_valid_from_key()] = _date_field_validator()
         schema_fields.update(
             _build_features_schema_fields(
-                _CONSUMPTION_FEATURE_DEFAULTS, defaults, current_features
+                active_feature_defs, defaults, current_features
             )
         )
 

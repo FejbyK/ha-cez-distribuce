@@ -101,12 +101,10 @@ UPDATE_INTERVAL_SECONDS = 3600  # 1 hodina
 DATA_READINGS = "readings"
 DATA_SIGNALS = "signals"
 DATA_OUTAGES = "outages"
-DATA_SUPPLY_POINTS = "supply_points"
 
 # Stavy HDO
 HDO_STATE_VT = "VT"
 HDO_STATE_NT = "NT"
-HDO_STATE_UNKNOWN = "Neznámý"
 
 # Přípony externích dlouhodobých statistik (cez_distribuce:<ean>_<suffix>)
 STATISTIC_CONSUMPTION = "consumption"
@@ -203,22 +201,8 @@ PND_ASSEMBLY_HOURLY_PRODUCTION = "06"
 # Issue #40/#32: sestava 17 = denní stavy registrů elektroměru (celkem,
 # VT, NT - to, co ukazuje web Portálu naměřených dat). Podle reportu
 # z #32 ji pnd/status nabízí jen části odběrných míst (u jiných vrací
-# HTTP 400) a schéma odpovědi zatím neznáme - integrace ji proto zatím
-# jen jednorázově stáhne a zaloguje (coordinator._async_probe_assembly_code),
-# když ji pnd/status nabízí.
+# HTTP 400).
 PND_ASSEMBLY_DAILY_REGISTERS = "17"
-
-# Kódy, jejichž význam známe (hodinová energie, 15min výkon) - ostatní
-# kódy, které pnd/status nabídne, integrace jednou po startu "osahá"
-# vzorkem a zaloguje (issue #32 - hledáme denní registry VT/NT u
-# odběrných míst s měřením typu C, kde sestava 17 není; u spotřeby
-# zbývají 01/07/09/11, u výroby 04/08/10/12).
-PND_KNOWN_ASSEMBLY_CODES = (
-    PND_ASSEMBLY_HOURLY,
-    PND_ASSEMBLY_15MIN,
-    PND_ASSEMBLY_HOURLY_PRODUCTION,
-    "02",  # 15min výkon dodávky (issue #24)
-)
 
 # Mapování na skutečný krok dat v minutách - používá ho i
 # pnd_processing.infer_interval_minutes() jako fallback, kdyby se krok
@@ -268,8 +252,6 @@ def pnd_max_interval_days_for(assembly_code: str) -> int:
 MAX_PND_INTERVAL_DAYS = 366
 MAX_PND_15MIN_INTERVAL_DAYS = 90
 MAX_BACKFILL_YEARS = 3
-
-DATA_PND_LAST_IMPORTED = "pnd_last_imported"
 
 # Bezpečnostní "ohlédnutí zpátky" při KAŽDÉ aktualizaci, ne jen posun
 # dopředu od posledního naimportovaného bodu. Důvod: ČEZ občas doplňuje
