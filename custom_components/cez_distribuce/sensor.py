@@ -47,6 +47,7 @@ from .const import (
     STATISTIC_COST_VT,
     STATISTIC_PRODUCTION,
     STATISTIC_PRODUCTION_COST,
+    mask_ean,
 )
 from .coordinator import CezDistribuceCoordinator
 
@@ -272,7 +273,7 @@ def _remove_stale_production_reading_entities(hass: HomeAssistant, ean: str) -> 
                 "Odstraňuji entitu %s - odečty VT/NT u výrobního EAN %s jsou "
                 "registry odběru, ne dodávky (issue #30).",
                 entity_id,
-                ean,
+                mask_ean(ean),
             )
             registry.async_remove(entity_id)
 
@@ -340,9 +341,12 @@ _device_info = build_device_info
 class CezCurrentPriceSensor(CezTimeAwareSensor):
     """Aktuální cena za kWh podle HDO stavu."""
 
-    _attr_native_unit_of_measurement = "Kč/kWh"
     _attr_icon = "mdi:alpha-c-circle"
     _attr_has_entity_name = True
+
+    @property
+    def native_unit_of_measurement(self) -> str:
+        return f"{self.coordinator.currency}/kWh"
 
     def __init__(
         self,
@@ -456,7 +460,7 @@ class CezHdoStateSensor(CezTimeAwareSensor):
         }
 
 
-class CezHdoScheduleSensor(CoordinatorEntity[CezDistribuceCoordinator], SensorEntity):
+class CezHdoScheduleSensor(CezTimeAwareSensor):
     """Přehled NT intervalů HDO pro dnešní den."""
 
     _attr_icon = "mdi:clock-time-eight-outline"
@@ -497,7 +501,7 @@ class CezHdoScheduleSensor(CoordinatorEntity[CezDistribuceCoordinator], SensorEn
         }
 
 
-class CezTariffBoundarySensor(CoordinatorEntity[CezDistribuceCoordinator], SensorEntity):
+class CezTariffBoundarySensor(CezTimeAwareSensor):
     """Čas začátku / konce aktuálního nebo nejbližšího VT/NT období."""
 
     _attr_icon = "mdi:clock-outline"
@@ -537,7 +541,7 @@ class CezTariffBoundarySensor(CoordinatorEntity[CezDistribuceCoordinator], Senso
         return _minute_to_hhmm(minute)
 
 
-class CezTariffCountdownSensor(CoordinatorEntity[CezDistribuceCoordinator], SensorEntity):
+class CezTariffCountdownSensor(CezTimeAwareSensor):
     """Minutový odpočet do konce VT/NT období."""
 
     _attr_native_unit_of_measurement = "min"
@@ -1277,7 +1281,6 @@ class CezConsumptionFreshnessSensor(CoordinatorEntity[CezDistribuceCoordinator],
             return attrs
         attrs.update(
             {
-                "pnd_status_partner": info.get("partner"),
                 "pnd_status_assembly_code_pouzity": info.get("assembly_code_used"),
                 "pnd_status_kody_nalezene": info.get("codes_found"),
                 "pnd_status_pouzity_kod_nabizen": info.get("assembly_code_offered"),

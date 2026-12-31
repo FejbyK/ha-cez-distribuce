@@ -9,7 +9,7 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.core import callback
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.data_entry_flow import AbortFlow, FlowResult
 from homeassistant.util import dt as dt_util
 
 from homeassistant.helpers.selector import (
@@ -84,13 +84,18 @@ from .pricing import (
 
 _LOGGER = logging.getLogger(__name__)
 
+USERNAME_SELECTOR = TextSelector(
+    TextSelectorConfig(type=TextSelectorType.EMAIL, autocomplete="username")
+)
 PASSWORD_SELECTOR = TextSelector(
-    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+    TextSelectorConfig(
+        type=TextSelectorType.PASSWORD, autocomplete="current-password"
+    )
 )
 
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
-        vol.Required(CONF_USERNAME): str,
+        vol.Required(CONF_USERNAME): USERNAME_SELECTOR,
         vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR,
     }
 )
@@ -195,7 +200,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._selected_environment: tuple[str, str] | None = None
         self._hdo_signals: list[str] = []
         self._signals_data: Any = None
-        self._client: CezDistribuceApiClient | None = None
+        self._signals_loaded: bool = False
 
     @staticmethod
     @callback
@@ -228,30 +233,40 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             _LOGGER.exception("Neočekávaná chyba při přihlašování", exc_info=err)
         return "cannot_connect"
 
-    async def _async_close_client(self) -> None:
-        """Uzavře HTTP session sdíleného klienta průvodce."""
-        if self._client is not None:
-            client = self._client
-            self._client = None
-            await client.async_close()
+    def _create_client(self) -> CezDistribuceApiClient:
+        """Vytvoří nového API klienta s sdíleným SSL kontextem HA."""
+        ssl_context = get_default_context() if get_default_context is not None else None
+        return CezDistribuceApiClient(
+            username=self._username,
+            password=self._password,
+            ssl_context=ssl_context,
+        )
 
-    async def _async_get_client(self) -> CezDistribuceApiClient:
-        """Přihlásí se nejvýše jednou a vrací klienta sdíleného pro celý flow."""
-        if self._client is None:
-            _LOGGER.debug("Config flow: vytvářím klienta a přihlašuji se k ČEZ.")
-            ssl_context = get_default_context() if get_default_context is not None else None
-            client = CezDistribuceApiClient(
-                username=self._username,
-                password=self._password,
-                ssl_context=ssl_context,
+    async def _async_abort_if_selected_configured(self) -> None:
+        """Nastaví unique_id podle EAN a okamžitě ukončí flow, pokud už existuje."""
+        await self.async_set_unique_id(self._selected_ean)
+        self._abort_if_unique_id_configured()
+
+    async def _async_load_hdo_signals(self, client: CezDistribuceApiClient) -> None:
+        """Načte HDO signály pro vybrané spotřební OM v rámci aktivní session."""
+        try:
+            if self._selected_environment:
+                await client.select_environment(*self._selected_environment)
+            self._signals_data = await client.get_signals(self._selected_ean)
+            options_loaded, _ = build_hdo_signal_options(
+                self._signals_data,
+                today=dt_util.now().date(),
+                language=_hass_language(self.hass),
             )
-            try:
-                await client.login()
-            except Exception:
-                await client.async_close()
-                raise
-            self._client = client
-        return self._client
+            self._hdo_signals = list(options_loaded.keys())
+            _LOGGER.debug(
+                "Config flow: načteno HDO signálů=%d.",
+                len(self._hdo_signals),
+            )
+        except Exception:
+            _LOGGER.exception("Nepodařilo se načíst HDO signály.")
+        finally:
+            self._signals_loaded = True
 
     # ------------------------------------------------------------------
     # Krok 1 – přihlašovací údaje
@@ -266,17 +281,30 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             self._username = user_input[CONF_USERNAME]
             self._password = user_input[CONF_PASSWORD]
-            # Nové odeslání formuláře = možná jiné údaje, přihlásit znovu.
-            await self._async_close_client()
+            self._signals_data = None
+            self._hdo_signals = []
+            self._signals_loaded = False
 
             try:
-                client = await self._async_get_client()
-                _LOGGER.debug("Config flow: načítám odběrná místa.")
-                self._supply_points = await self._async_load_supply_points(client)
-                _LOGGER.debug(
-                    "Config flow: načteno odběrných míst=%d.",
-                    len(self._supply_points),
-                )
+                async with self._create_client() as client:
+                    _LOGGER.debug("Config flow: vytvářím klienta a přihlašuji se k ČEZ.")
+                    await client.login()
+                    _LOGGER.debug("Config flow: načítám odběrná místa.")
+                    self._supply_points = await self._async_load_supply_points(client)
+                    _LOGGER.debug(
+                        "Config flow: načteno odběrných míst=%d.",
+                        len(self._supply_points),
+                    )
+                    if len(self._supply_points) == 1:
+                        self._select_point(self._supply_points[0])
+                        await self._async_abort_if_selected_configured()
+                        is_production = (
+                            self._selected_om_type or OM_TYPE_CONSUMPTION
+                        ) in OM_TYPES_PRODUCTION
+                        if not is_production:
+                            await self._async_load_hdo_signals(client)
+            except AbortFlow:
+                raise
             except Exception as err:  # noqa: BLE001
                 errors["base"] = self._login_error_key(err)
 
@@ -284,7 +312,6 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if not self._supply_points:
                     errors["base"] = "no_supply_points"
                 elif len(self._supply_points) == 1:
-                    self._select_point(self._supply_points[0])
                     return await self.async_step_select_hdo_signal()
                 else:
                     return await self.async_step_select_supply_point()
@@ -310,6 +337,10 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
             if point:
                 self._select_point(point)
+                await self._async_abort_if_selected_configured()
+                self._signals_data = None
+                self._hdo_signals = []
+                self._signals_loaded = False
                 return await self.async_step_select_hdo_signal()
 
         show_environment = (
@@ -348,24 +379,14 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._signals_data = None
             return await self.async_step_configure_features()
 
-        if self._signals_data is None and not self._hdo_signals:
+        if not self._signals_loaded and self._signals_data is None and not self._hdo_signals:
             try:
-                client = await self._async_get_client()
-                if self._selected_environment:
-                    await client.select_environment(*self._selected_environment)
-                self._signals_data = await client.get_signals(self._selected_ean)
-                options_loaded, _ = build_hdo_signal_options(
-                    self._signals_data,
-                    today=dt_util.now().date(),
-                    language=_hass_language(self.hass),
-                )
-                self._hdo_signals = list(options_loaded.keys())
-                _LOGGER.debug(
-                    "Config flow: načteno HDO signálů=%d.",
-                    len(self._hdo_signals),
-                )
+                async with self._create_client() as client:
+                    await client.login()
+                    await self._async_load_hdo_signals(client)
             except Exception:
                 _LOGGER.exception("Nepodařilo se načíst HDO signály.")
+                self._signals_loaded = True
 
         # Jednotarifní OM bez HDO signálů -> výběr funkcí a ceny VT
         if not self._hdo_signals:
@@ -582,7 +603,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 {
                     vol.Required(
                         CONF_USERNAME, default=entry.data.get(CONF_USERNAME, "")
-                    ): str,
+                    ): USERNAME_SELECTOR,
                     vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR,
                 }
             ),
@@ -680,11 +701,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             bool(title),
             bool(self._selected_ean),
         )
-        try:
-            await self.async_set_unique_id(self._selected_ean)
-            self._abort_if_unique_id_configured()
-        finally:
-            await self._async_close_client()
+        await self._async_abort_if_selected_configured()
         return self.async_create_entry(
             title=title,
             data={

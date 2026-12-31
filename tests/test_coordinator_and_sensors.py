@@ -154,6 +154,9 @@ def _install_stubs() -> dict[str, Any]:
         def __init__(self, *args, **kwargs) -> None:
             pass
 
+        def clear(self) -> None:
+            pass
+
     class _FakeClientTimeout:
         def __init__(self, total=None) -> None:
             self.total = total
@@ -225,12 +228,15 @@ def _install_stubs() -> dict[str, Any]:
 
     ha_def = types.ModuleType("homeassistant.data_entry_flow")
     ha_def.FlowResult = dict
+    ha_def.AbortFlow = type("AbortFlow", (Exception,), {})
     _put("homeassistant.data_entry_flow", ha_def)
 
     ha_exc = types.ModuleType("homeassistant.exceptions")
-    ha_exc.ConfigEntryAuthFailed = type("ConfigEntryAuthFailed", (Exception,), {})
-    ha_exc.ConfigEntryError = type("ConfigEntryError", (Exception,), {})
-    ha_exc.ConfigEntryNotReady = type("ConfigEntryNotReady", (Exception,), {})
+    _ha_error = type("HomeAssistantError", (Exception,), {})
+    ha_exc.HomeAssistantError = _ha_error
+    ha_exc.ConfigEntryAuthFailed = type("ConfigEntryAuthFailed", (_ha_error,), {})
+    ha_exc.ConfigEntryError = type("ConfigEntryError", (_ha_error,), {})
+    ha_exc.ConfigEntryNotReady = type("ConfigEntryNotReady", (_ha_error,), {})
     _put("homeassistant.exceptions", ha_exc)
 
     ha_util = types.ModuleType("homeassistant.util")
@@ -353,12 +359,20 @@ def _install_stubs() -> dict[str, Any]:
         pass
 
     class _FakeTextSelectorType(StrEnum):
+        EMAIL = "email"
         PASSWORD = "password"
         TEXT = "text"
 
     class _FakeTextSelectorConfig:
-        def __init__(self, *, type: Any = _FakeTextSelectorType.TEXT, **_kwargs) -> None:
+        def __init__(
+            self,
+            *,
+            type: Any = _FakeTextSelectorType.TEXT,
+            autocomplete: str | None = None,
+            **_kwargs,
+        ) -> None:
             self.type = type
+            self.autocomplete = autocomplete
 
     class _FakeTextSelector:
         def __init__(self, config: Any = None) -> None:
@@ -406,6 +420,12 @@ def _install_stubs() -> dict[str, Any]:
             if backing is not None:
                 backing[self._key] = data
 
+        async def async_remove(self) -> None:
+            self._data = None
+            backing = getattr(self._hass, "store_backing", None)
+            if backing is not None:
+                backing.pop(self._key, None)
+
     ha_storage.Store = _FakeStore
     _put("homeassistant.helpers.storage", ha_storage)
 
@@ -415,11 +435,12 @@ def _install_stubs() -> dict[str, Any]:
         def __class_getitem__(cls, _item):
             return cls
 
-        def __init__(self, hass, logger, name, update_interval=None) -> None:
+        def __init__(self, hass, logger, name, update_interval=None, config_entry=None) -> None:
             self.hass = hass
             self.logger = logger
             self.name = name
             self.update_interval = update_interval
+            self.config_entry = config_entry
             self.data = None
 
         def async_set_updated_data(self, data) -> None:
@@ -479,7 +500,20 @@ class _FakeApiClient:
         self._unit = unit
         self.pnd_calls = 0
         self.pnd_status_calls = 0
+        self.close_calls = 0
         self.requested_assembly_codes: list[str] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        await self.async_close()
+
+    async def login(self) -> None:
+        return None
+
+    async def async_close(self) -> None:
+        self.close_calls += 1
 
     async def get_readings(self, _uid: str):
         return list(self._readings)
@@ -1515,7 +1549,6 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
             ]
         }
         fake_client = _FakeApiClient([], signals=signals_data)
-        fake_client.async_close = lambda: asyncio.sleep(0)
 
         flow = self.cez_flow.CezDistribuceConfigFlow()
         flow.hass = hass
@@ -1525,13 +1558,14 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         flow._selected_uid = "uid-11"
         flow._selected_title = "Doma"
         flow._selected_om_type = "S"
-        flow._client = fake_client
+        flow._create_client = lambda: fake_client  # type: ignore[method-assign]
         flow.async_show_form = lambda **kwargs: {"type": "form", **kwargs}
         flow.async_create_entry = lambda **kwargs: {"type": "create_entry", **kwargs}
         flow.async_set_unique_id = lambda _uid: asyncio.sleep(0)
         flow._abort_if_unique_id_configured = lambda: None
 
         form = await flow.async_step_select_hdo_signal()
+        self.assertEqual(fake_client.close_calls, 1)
         self.assertEqual(form["step_id"], "select_hdo_signal")
         hdo_options = form["data_schema"][self.cez_const.CONF_HDO_SIGNAL]
         self.assertIn("00:00-06:00, 22:00-24:00", hdo_options["a3b7dp01"])
@@ -2979,6 +3013,7 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         class _ScriptedMepasSession:
             def __init__(self, mode: str) -> None:
                 self._mode = mode
+                self._state = ""
 
             async def __aenter__(self):
                 return self
@@ -2988,6 +3023,10 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
 
             def get(self, url: str, **_kwargs):
                 if "/oidc/authorize" in url:
+                    import urllib.parse
+
+                    parsed = urllib.parse.urlparse(url)
+                    self._state = urllib.parse.parse_qs(parsed.query).get("state", [""])[0]
                     return _FakeResp(
                         302,
                         "",
@@ -3004,13 +3043,38 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
                         return _FakeResp(401, login_form_html, url)
                     if self._mode == "bad_pw_200":
                         return _FakeResp(200, login_form_html, url)
+                    if self._mode == "bad_state":
+                        return _FakeResp(
+                            302,
+                            "",
+                            url,
+                            {"Location": "cda://validation/?code=secret-auth-code&state=wrong-state"},
+                        )
                     return _FakeResp(
                         302,
                         "",
                         url,
-                        {"Location": "cda://validation/?code=secret-auth-code"},
+                        {
+                            "Location": (
+                                f"cda://validation/?code=secret-auth-code&state={self._state}"
+                            )
+                        },
                     )
                 if "/accessToken" in url:
+                    if self._mode == "token_error_400":
+                        return _FakeResp(
+                            400,
+                            '{"error":"invalid_grant","id_token":"LEAKED-TOKEN"}',
+                            url,
+                            {"Content-Type": "application/json"},
+                        )
+                    if self._mode == "token_invalid_json":
+                        return _FakeResp(
+                            200,
+                            "SECRET-RAW-TOKEN-BODY",
+                            url,
+                            {"Content-Type": "text/plain"},
+                        )
                     return _FakeResp(
                         200,
                         json.dumps(
@@ -3045,6 +3109,21 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
             self.assertIn("refresh_token", msg)
             self.assertNotIn("SECRET-ID-JWT", msg)
             self.assertNotIn("SECRET-REFRESH-TOKEN", msg)
+
+            aiohttp_mod.ClientSession = lambda **_kw: _ScriptedMepasSession("bad_state")
+            with self.assertRaises(self.cez_api.CezAuthError) as state_ctx:
+                await client.login_mepas()
+            self.assertIn("state", str(state_ctx.exception))
+
+            aiohttp_mod.ClientSession = lambda **_kw: _ScriptedMepasSession("token_error_400")
+            with self.assertRaises(self.cez_api.CezApiError) as tok400_ctx:
+                await client.login_mepas()
+            self.assertNotIn("LEAKED-TOKEN", str(tok400_ctx.exception))
+
+            aiohttp_mod.ClientSession = lambda **_kw: _ScriptedMepasSession("token_invalid_json")
+            with self.assertRaises(self.cez_api.CezApiError) as tokbad_ctx:
+                await client.login_mepas()
+            self.assertNotIn("SECRET-RAW-TOKEN-BODY", str(tokbad_ctx.exception))
         finally:
             aiohttp_mod.ClientSession = orig_session
             self.cez_api.BeautifulSoup = orig_bs  # type: ignore[assignment]
@@ -3129,6 +3208,321 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         await bg_coord.async_sync_pnd_in_background()
         self.assertEqual(reauth_called, 1)
         self.assertEqual(bg_client.pnd_calls, 1)
+
+    async def test_audit_selectors_abort_and_session_cleanup(self) -> None:
+        """Config flow používá EMAIL/PASSWORD s autocomplete, zavře session i při abortu a ihned detekuje duplicitní EAN."""
+        sel = sys.modules["homeassistant.helpers.selector"]
+        abort_exc = sys.modules["homeassistant.data_entry_flow"].AbortFlow
+
+        user_un = self.cez_flow.STEP_USER_DATA_SCHEMA[self.cez_const.CONF_USERNAME]
+        user_pw = self.cez_flow.STEP_USER_DATA_SCHEMA[self.cez_const.CONF_PASSWORD]
+        self.assertIsInstance(user_un, sel.TextSelector)
+        self.assertEqual(user_un.config.type, sel.TextSelectorType.EMAIL)
+        self.assertEqual(user_un.config.autocomplete, "username")
+        self.assertEqual(user_pw.config.autocomplete, "current-password")
+
+        ean = "859182400100000999"
+        signal_calls = 0
+
+        class _SinglePointClient(_FakeApiClient):
+            environment_options: list[dict[str, str]] = []
+            portal_environment = None
+
+            async def get_supply_points(self):
+                return {
+                    "vstelleBlocks": {
+                        "blocks": [
+                            {
+                                "vstelles": [
+                                    {
+                                        "ean": ean,
+                                        "uid": "u-1",
+                                        "partner": "p-1",
+                                        "typ": "S",
+                                        "adresa": {"adresaComplete": "Test 1"},
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+
+            async def get_signals(self, _ean: str):
+                nonlocal signal_calls
+                signal_calls += 1
+                return {"signals": []}
+
+        client = _SinglePointClient([])
+        flow = self.cez_flow.CezDistribuceConfigFlow()
+        flow.hass = _FakeHass(_FakeRecorder())
+        flow._create_client = lambda: client  # type: ignore[method-assign]
+        flow.async_set_unique_id = lambda _uid: asyncio.sleep(0)
+
+        def _abort() -> None:
+            raise abort_exc("already_configured")
+
+        flow._abort_if_unique_id_configured = _abort
+        with self.assertRaises(abort_exc):
+            await flow.async_step_user(
+                {self.cez_const.CONF_USERNAME: "u@e.cz", self.cez_const.CONF_PASSWORD: "pw"}
+            )
+        self.assertEqual(client.close_calls, 1)
+        self.assertEqual(signal_calls, 0)
+
+        # Reconfigure má EMAIL selector
+        reconf_entry = _FakeEntry(
+            data={self.cez_const.CONF_USERNAME: "u@e.cz", self.cez_const.CONF_EAN: ean}
+        )
+        flow._get_reconfigure_entry = lambda: reconf_entry  # type: ignore[method-assign]
+        flow.async_show_form = lambda **kwargs: {"type": "form", **kwargs}  # type: ignore[method-assign]
+        reconf = await flow.async_step_reconfigure(None)
+        reconf_un = reconf["data_schema"][self.cez_const.CONF_USERNAME]
+        self.assertEqual(reconf_un.config.type, sel.TextSelectorType.EMAIL)
+        self.assertEqual(reconf_un.config.autocomplete, "username")
+
+    async def test_audit_api_portal_login_401_and_safe_endpoint(self) -> None:
+        """login() rozpozná HTTP 401 formulář jako špatné heslo a _safe_endpoint maskuje citlivá ID."""
+        self.assertEqual(
+            self.cez_api._safe_endpoint(
+                "https://prodng.cezdis-cloudapps.net/pnd/status/0012345678?token=abc"
+            ),
+            "prodng.cezdis-cloudapps.net/pnd/status/<redacted>?keys=token",
+        )
+        self.assertEqual(
+            self.cez_api._safe_endpoint(
+                "https://prodng.cezdis-cloudapps.net/pnd/data/p-short"
+            ),
+            "prodng.cezdis-cloudapps.net/pnd/data/<redacted>",
+        )
+        self.assertEqual(
+            self.cez_api._safe_endpoint(
+                "https://dip.cezdistribuce.cz/irj/portal/signals/859182400123456789"
+            ),
+            "dip.cezdistribuce.cz/irj/portal/signals/<redacted>",
+        )
+
+        class _FakeNode:
+            def __init__(self, value: str) -> None:
+                self._value = value
+
+            def get(self, _k: str, default=None):
+                return self._value if _k == "value" else default
+
+        class _FakeSoup:
+            def __init__(self, html: str, _parser: str = "html.parser") -> None:
+                self._html = html
+
+            def find(self, _tag: str, attrs: dict[str, Any] | None = None):
+                if attrs and attrs.get("name") == "execution" and 'name="execution"' in self._html:
+                    return _FakeNode("exec-42")
+                if attrs and attrs.get("type") == "password" and 'type="password"' in self._html:
+                    return _FakeNode("")
+                return None
+
+        class _FakeResp:
+            def __init__(self, status: int, body: str, url: str) -> None:
+                self.status = status
+                self._body = body
+                self.url = types.SimpleNamespace(
+                    host="mepas.cez.cz", path="/cas/login", query={}
+                )
+                self._url_str = url
+                self.headers = {"Content-Type": "text/html"}
+                self.history = ()
+
+            async def text(self) -> str:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        login_html = (
+            '<form><input name="execution" value="exec-42">'
+            '<input type="password" name="password"></form>'
+        )
+
+        class _FakeAuthSession:
+            closed = False
+
+            def get(self, _url: str, **_kw):
+                resp = _FakeResp(200, login_html, "https://mepas.cez.cz/cas/login")
+                resp.url = "https://mepas.cez.cz/cas/login"  # type: ignore[assignment]
+                return resp
+
+            def post(self, _url: str, **_kw):
+                return _FakeResp(401, login_html, "https://mepas.cez.cz/cas/login")
+
+            async def close(self) -> None:
+                self.closed = True
+
+        orig_bs = self.cez_api.BeautifulSoup
+        self.cez_api.BeautifulSoup = _FakeSoup  # type: ignore[assignment]
+        try:
+            client = self.cez_api.CezDistribuceApiClient("u@e.cz", "wrong")
+            client._get_auth_session = lambda: _FakeAuthSession()  # type: ignore[method-assign]
+            with self.assertRaises(self.cez_api.CezInvalidCredentialsError):
+                await client.login()
+        finally:
+            self.cez_api.BeautifulSoup = orig_bs  # type: ignore[assignment]
+
+    async def test_audit_coordinator_privacy_lifecycle_and_reauth(self) -> None:
+        """pnd_status neukládá/neloguje partner ani syrový JSON, unload flushne a remove smaže Store, služby spouští reauth."""
+        import logging
+
+        ha_exc = sys.modules["homeassistant.exceptions"]
+        ean = "859182400100000888"
+        partner = "0099887766"
+        hass = _FakeHass(_FakeRecorder())
+        hass.store_backing = {}
+        entry = _FakeEntry(
+            entry_id="entry-audit",
+            data={
+                self.cez_const.CONF_EAN: ean,
+                self.cez_const.CONF_PARTNER: partner,
+            },
+        )
+
+        class _StatusClient(_FakeApiClient):
+            async def get_pnd_status(self, _p: str):
+                return {
+                    "supplyPointList": [
+                        {"ean": ean, "partner": partner, "assemblyCode": "03", "typMereni": "C"}
+                    ]
+                }
+
+        coord = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            _StatusClient([]),
+            ean=ean,
+            uid="u-audit",
+            partner=partner,
+            anlage="a-audit",
+            config_entry=entry,
+        )
+        self.assertIs(coord.config_entry, entry)
+
+        with self.assertLogs(self.cez_coord._LOGGER, level=logging.DEBUG) as cm:
+            await coord._async_log_pnd_status()
+        joined_logs = "\n".join(cm.output)
+        self.assertNotIn(partner, joined_logs)
+        self.assertNotIn(ean, joined_logs)
+        self.assertNotIn("supplyPointList\": [", joined_logs)
+        self.assertNotIn("partner", coord.pnd_status_info or {})
+
+        # Unload flush + remove deletes all 3 stores & dismisses notification
+        coord._hdo_history = {"2026-05-01": "00:00-06:00"}
+        coord._hdo_store_dirty = True
+        coord._pnd_store_dirty = True
+        coord._portal_cache_dirty = True
+        coord.data = {self.cez_const.DATA_OUTAGES: []}
+        hass.data[self.cez_const.DOMAIN] = {entry.entry_id: coord}
+
+        async def _fake_unload_platforms(_entry, _platforms):
+            return True
+
+        hass.config_entries = types.SimpleNamespace(
+            async_unload_platforms=_fake_unload_platforms
+        )
+        unloaded = await self.cez_init.async_unload_entry(hass, entry)
+        self.assertTrue(unloaded)
+        self.assertEqual(len(hass.store_backing), 3)
+
+        dismissed: list[str] = []
+        orig_pn = self.cez_coord.persistent_notification
+        self.cez_coord.persistent_notification = types.SimpleNamespace(
+            async_dismiss=lambda _h, nid: dismissed.append(nid)
+        )
+        try:
+            await self.cez_init.async_remove_entry(hass, entry)
+        finally:
+            self.cez_coord.persistent_notification = orig_pn
+        self.assertEqual(hass.store_backing, {})
+        self.assertEqual(dismissed, [f"{self.cez_const.DOMAIN}_currency_mismatch_{ean}"])
+
+        # _async_enrich_partner_and_anlage triggers reauth on CezInvalidCredentialsError
+        reauth_hits = 0
+
+        def _count_reauth(_h):
+            nonlocal reauth_hits
+            reauth_hits += 1
+
+        cez_api_ref = self.cez_api
+
+        class _CredFailClient(_FakeApiClient):
+            async def get_supply_points(self):
+                raise cez_api_ref.CezInvalidCredentialsError("bad pw")
+
+        entry_no_partner = _FakeEntry(
+            entry_id="entry-enrich",
+            data={self.cez_const.CONF_EAN: ean, "uid": "u-1"},
+        )
+        entry_no_partner.async_start_reauth = _count_reauth  # type: ignore[attr-defined]
+        await self.cez_init._async_enrich_partner_and_anlage(
+            hass, entry_no_partner, _CredFailClient([]), coord, "u-1"
+        )
+        self.assertEqual(reauth_hits, 1)
+
+        # recalculate_statistics service triggers reauth + raises HomeAssistantError
+        svc_reauth = 0
+
+        def _svc_reauth():
+            nonlocal svc_reauth
+            svc_reauth += 1
+
+        svc_coord = self.cez_coord.CezDistribuceCoordinator(
+            hass, _FakeApiClient([]), ean=ean, uid="u-svc", on_auth_failed=_svc_reauth
+        )
+
+        async def _raise_auth(**_kw):
+            raise ha_exc.ConfigEntryAuthFailed("expired")
+
+        svc_coord.async_recalculate_statistics = _raise_auth  # type: ignore[method-assign]
+        hass.data[self.cez_const.DOMAIN] = {"svc": svc_coord}
+        self.cez_init._async_register_services(hass)
+        with self.assertRaises(ha_exc.HomeAssistantError):
+            await hass.services.async_call(
+                self.cez_const.DOMAIN,
+                self.cez_const.SERVICE_RECALCULATE_STATISTICS,
+                {},
+            )
+        self.assertEqual(svc_reauth, 1)
+
+    async def test_audit_sensor_currency_time_aware_and_no_partner(self) -> None:
+        """Senzory: dynamická měna, CezTimeAwareSensor pro HDO a bez pnd_status_partner."""
+        hass = _FakeHass(_FakeRecorder(), currency="EUR")
+        ean = "859182400100000777"
+        entry = _FakeEntry(entry_id="entry-s", title="Doma", data={self.cez_const.CONF_EAN: ean})
+        coord = self.cez_coord.CezDistribuceCoordinator(
+            hass, _FakeApiClient([]), ean=ean, uid="u-s"
+        )
+        coord.pnd_status_info = {
+            "assembly_code_used": "03",
+            "codes_found": ["03"],
+            "error": "HTTP 403",
+        }
+
+        price_sensor = self.cez_sensor.CezCurrentPriceSensor(coord, entry, ean, "sig1")
+        self.assertEqual(price_sensor.native_unit_of_measurement, "EUR/kWh")
+
+        freshness = self.cez_sensor.CezConsumptionFreshnessSensor(coord, entry, ean)
+        self.assertNotIn("pnd_status_partner", freshness.extra_state_attributes)
+
+        self.assertTrue(
+            issubclass(self.cez_sensor.CezHdoScheduleSensor, self.cez_sensor.CezTimeAwareSensor)
+        )
+        self.assertTrue(
+            issubclass(
+                self.cez_sensor.CezTariffBoundarySensor, self.cez_sensor.CezTimeAwareSensor
+            )
+        )
+        self.assertTrue(
+            issubclass(
+                self.cez_sensor.CezTariffCountdownSensor, self.cez_sensor.CezTimeAwareSensor
+            )
+        )
 
 
 if __name__ == "__main__":

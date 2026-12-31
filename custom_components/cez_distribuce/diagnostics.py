@@ -50,7 +50,14 @@ TO_REDACT: set[str] = {
     "idDeviceSet",
     "access_token",
     "refresh_token",
+    "id_token",
+    "idToken",
+    "accessToken",
+    "refreshToken",
     "token",
+    "title",
+    "adresa",
+    "adresaComplete",
 }
 
 _EAN_RE = re.compile(r"(?<!\d)\d{18}(?!\d)")

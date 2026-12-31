@@ -17,6 +17,7 @@ from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryError,
     ConfigEntryNotReady,
+    HomeAssistantError,
 )
 try:
     from homeassistant.core import SupportsResponse
@@ -86,8 +87,9 @@ from .const import (
     OM_TYPE_CONSUMPTION,
     OM_TYPES_PRODUCTION,
     SERVICE_RECALCULATE_STATISTICS,
+    mask_ean,
 )
-from .coordinator import CezDistribuceCoordinator
+from .coordinator import CezDistribuceCoordinator, async_remove_storage_for_ean
 from .pricing import PriceScheduleError, parse_iso_date
 
 _LOGGER = logging.getLogger(__name__)
@@ -195,7 +197,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 call_kwargs["start_date"] = start_date
                 call_kwargs["end_date"] = end_date
                 call_kwargs["dry_run"] = dry_run
-            res = await coordinator.async_recalculate_statistics(**call_kwargs)
+            try:
+                res = await coordinator.async_recalculate_statistics(**call_kwargs)
+            except ConfigEntryAuthFailed as err:
+                coordinator.trigger_reauth()
+                raise HomeAssistantError(str(err)) from err
             if isinstance(res, dict):
                 results.append(res)
         if target_ean and matched == 0:
@@ -203,7 +209,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 "Služba %s.%s: nebylo nalezeno žádné odběrné místo s EAN '%s'.",
                 DOMAIN,
                 SERVICE_RECALCULATE_STATISTICS,
-                target_ean,
+                mask_ean(target_ean),
             )
         return {
             "dry_run": dry_run,
@@ -306,6 +312,16 @@ async def _async_enrich_partner_and_anlage(
                 bool(partner),
                 bool(anlage),
             )
+    except asyncio.CancelledError:
+        raise
+    except CezInvalidCredentialsError as err:
+        _LOGGER.warning(
+            "Přihlášení do ČEZ při doplňování metadat selhalo (%s); spouštím re-autorizaci.",
+            err,
+        )
+        start_reauth = getattr(entry, "async_start_reauth", None)
+        if callable(start_reauth):
+            start_reauth(hass)
     except Exception:  # noqa: BLE001
         _LOGGER.exception(
             "Nepodařilo se doplnit metadata pro hodinová data; "
@@ -390,7 +406,7 @@ def _cleanup_empty_subdevices(hass: HomeAssistant, ean: str) -> None:
             if not er.async_entries_for_device(
                 ent_reg, device.id, include_disabled_entities=True
             ):
-                _LOGGER.info("Odstraňuji prázdné podzařízení %s.", device.name or group)
+                _LOGGER.info("Odstraňuji prázdné podzařízení %s.", group)
                 dev_reg.async_remove_device(device.id)
     except Exception:  # noqa: BLE001
         _LOGGER.debug("Úklid prázdných podzařízení ČEZ přeskočen.", exc_info=True)
@@ -590,6 +606,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         enable_costs=enable_costs,
         pnd_device_set_id=entry.data.get(CONF_PND_DEVICE_SET_ID),
         pnd_electrometer_id=entry.data.get(CONF_PND_ELECTROMETER_ID),
+        config_entry=entry,
     )
 
     # Rychlá cesta při restartu HA: pokud existuje lokální cache portálových dat,
@@ -615,7 +632,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info(
             "Start ČEZ (EAN %s) z cache dokončen za %.2f s (cache=%.2f s, platformy=%.2f s); "
             "přihlášení a aktualizace běží na pozadí.",
-            ean,
+            mask_ean(ean),
             time.monotonic() - t_start,
             t_cache - t_start,
             t_platforms - t_cache,
@@ -694,7 +711,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _LOGGER.info(
         "Start ČEZ (EAN %s) bez cache (%s) dokončen za %.2f s "
         "(login+prostředí=%.2f s, refresh=%.2f s, platformy=%.2f s).",
-        ean,
+        mask_ean(ean),
         coordinator.cache_miss_reason or "neznámý důvod",
         time.monotonic() - t_start,
         t_env - t_start,
@@ -706,11 +723,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Odstraní integraci."""
+    coordinator = (hass.data.get(DOMAIN) or {}).get(entry.entry_id)
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        if coordinator is not None and hasattr(coordinator, "async_flush_stores"):
+            await coordinator.async_flush_stores()
         hass.data[DOMAIN].pop(entry.entry_id, None)
         if not hass.data.get(DOMAIN) and hass.services.has_service(
             DOMAIN, SERVICE_RECALCULATE_STATISTICS
         ):
             hass.services.async_remove(DOMAIN, SERVICE_RECALCULATE_STATISTICS)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Uklidí uložená data a oznámení při smazání config entry."""
+    ean = entry.data.get(CONF_EAN, "")
+    if ean:
+        await async_remove_storage_for_ean(hass, ean)

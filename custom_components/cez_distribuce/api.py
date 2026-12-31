@@ -303,24 +303,28 @@ class _InvalidJsonResponse(CezApiError):
         preview: str,
         *,
         empty_body: bool = False,
+        redact_body: bool = False,
     ) -> None:
-        self.url = url
+        self.url = _safe_endpoint(url)
         self.status = status
         self.content_type = content_type
-        self.preview = preview
+        self._looks_like_portal_html = (
+            "text/html" in content_type.lower()
+            or preview.lower().lstrip().startswith("<html")
+        )
+        safe_preview = "<redacted>" if redact_body else _safe_error_preview(preview, 200)
+        self.preview = safe_preview
         self.empty_body = empty_body
+        detail = "" if redact_body else f": {safe_preview}"
         super().__init__(
-            f"Neplatná JSON odpověď z {url} "
-            f"(HTTP {status}, Content-Type: {content_type}): {preview}"
+            f"Neplatná JSON odpověď z {self.url} "
+            f"(HTTP {status}, Content-Type: {content_type}){detail}"
         )
 
     @property
     def looks_like_portal_html(self) -> bool:
         """Vrací True, pokud ČEZ místo API dat vrátil HTML portál."""
-        return (
-            "text/html" in self.content_type.lower()
-            or self.preview.lower().lstrip().startswith("<html")
-        )
+        return self._looks_like_portal_html
 
 
 def _response_diagnostics(
@@ -356,12 +360,24 @@ def _response_diagnostics(
     return diagnostics
 
 
+_SENSITIVE_PATH_RE = re.compile(r"(/pnd/(?:status|data)/)[^/]+")
+_LONG_NUMERIC_SEGMENT_RE = re.compile(r"/\d{8,}(?=/|$)")
+
+
 def _safe_endpoint(url: str) -> str:
-    """Vrátí host, cestu a názvy query parametrů bez jejich hodnot."""
+    """Vrátí host, cestu a názvy query parametrů bez jejich hodnot a citlivých ID."""
     parsed = urllib.parse.urlparse(url)
+    safe_path = _SENSITIVE_PATH_RE.sub(r"\1<redacted>", parsed.path)
+    safe_path = _LONG_NUMERIC_SEGMENT_RE.sub("/<redacted>", safe_path)
     query_keys = sorted(urllib.parse.parse_qs(parsed.query).keys())
     query = f"?keys={','.join(query_keys)}" if query_keys else ""
-    return f"{parsed.hostname}{parsed.path}{query}"
+    return f"{parsed.hostname}{safe_path}{query}"
+
+
+def _safe_error_preview(text: str, limit: int = 200) -> str:
+    """Zkrátí a zamaskuje úryvek chybové odpovědi pro bezpečné zalogování."""
+    collapsed = " ".join(str(text or "").split())
+    return _mask_text(collapsed[:limit])
 
 
 def _make_pkce_pair() -> tuple[str, str]:
@@ -395,7 +411,6 @@ class CezDistribuceApiClient:
         self,
         username: str,
         password: str,
-        session: aiohttp.ClientSession | None = None,
         base_url: str = CEZ_DISTRIBUCE_BASE_URL,
         client_id: str = CEZ_DISTRIBUCE_CLIENT_ID,
         portal_environment: tuple[str, str] | None = None,
@@ -406,7 +421,6 @@ class CezDistribuceApiClient:
         self._password = password
         self._base_url = base_url
         self._client_id = client_id
-        self._session = session
         self._ssl_context = ssl_context
         self._retry_delays = tuple(retry_delays)
 
@@ -602,7 +616,7 @@ class CezDistribuceApiClient:
             )
         if "/cas/login" not in login_url:
             raise CezAuthError(
-                f"CAS authorize: neočekávané přesměrování na {login_url!r}"
+                f"CAS authorize: neočekávané přesměrování na {_safe_endpoint(login_url)!r}"
             )
 
         soup = BeautifulSoup(html, "html.parser")
@@ -642,18 +656,21 @@ class CezDistribuceApiClient:
                 _LOGGER.debug(
                     "Portál vrátil 404 z landing iView, kód doručen - pokračuji"
                 )
-            elif resp.status not in (200, 302):
-                html = await resp.text()
-                _log_unexpected_page("login POST", str(resp.url), resp.status, html)
-                raise CezAuthError(f"Přihlášení selhalo, HTTP {resp.status}")
             else:
                 html = await resp.text()
-                if "Nesprávné" in html or "incorrect" in html.lower():
+                html_lower = html.lower()
+                if any(
+                    marker in html_lower
+                    for marker in ("nesprávné", "neplatné", "chybné", "incorrect")
+                ):
                     raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
                 if not landed_on_portal and _is_login_form(html):
                     # CAS vrátil znovu přihlašovací formulář = údaje
                     # neprošly, jen s jinou hláškou než "Nesprávné".
                     raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
+                if resp.status not in (200, 302):
+                    _log_unexpected_page("login POST", str(resp.url), resp.status, html)
+                    raise CezAuthError(f"Přihlášení selhalo, HTTP {resp.status}")
                 if not landed_on_portal:
                     # Řetěz přesměrování zůstal na CAS (mepas.cez.cz) -
                     # CAS chce po uživateli ještě něco (výběr účtu,
@@ -672,7 +689,7 @@ class CezDistribuceApiClient:
         token_url = f"{self._base_url}/rest-auth-api?path=/token/get"
         async with auth_session.get(token_url) as resp:
             try:
-                data = await self._read_json_response(resp, token_url)
+                data = await self._read_json_response(resp, token_url, redact_body=True)
             except _InvalidJsonResponse as err:
                 if err.looks_like_portal_html:
                     html = await resp.text()
@@ -730,7 +747,7 @@ class CezDistribuceApiClient:
             anon_session = self._get_anon_session()
             token_url = f"{self._base_url}/anonymous/rest-auth-api?path=/token/get"
             async with anon_session.get(token_url) as resp:
-                data = await self._read_json_response(resp, token_url)
+                data = await self._read_json_response(resp, token_url, redact_body=True)
                 self._anon_api_token = (
                     data
                     if isinstance(data, str)
@@ -1066,6 +1083,11 @@ class CezDistribuceApiClient:
 
             parsed = urllib.parse.urlparse(next_url)
             query = urllib.parse.parse_qs(parsed.query)
+            returned_state = query.get("state", [None])[0]
+            if not returned_state or not secrets.compare_digest(returned_state, state):
+                raise CezAuthError(
+                    "MEPAS: parametr 'state' v přesměrování chybí nebo nesouhlasí."
+                )
             code = query.get("code", [None])[0]
             if not code:
                 raise CezAuthError("V přesměrování nebyl nalezen 'code'.")
@@ -1085,7 +1107,9 @@ class CezDistribuceApiClient:
                 data=body,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             ) as resp:
-                data = await self._read_json_response(resp, MEPAS_TOKEN_URL)
+                data = await self._read_json_response(
+                    resp, MEPAS_TOKEN_URL, redact_body=True
+                )
 
         token_body = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else (data if isinstance(data, dict) else {})
         self._mepas_access_token = (
@@ -1218,7 +1242,8 @@ class CezDistribuceApiClient:
                     transient_attempt += 1
                     continue
                 raise CezApiError(
-                    f"HTTP {status} pro {url}: {text[:300]}", status_code=status
+                    f"HTTP {status} pro {_safe_endpoint(url)}: {_safe_error_preview(text, 200)}",
+                    status_code=status,
                 )
 
             if status in (401, 403):
@@ -1235,7 +1260,7 @@ class CezDistribuceApiClient:
                     "obnovuji... (pokus %d): %s",
                     status,
                     auth_attempt,
-                    text[:300],
+                    _safe_error_preview(text, 200),
                 )
                 if auth_attempt < LOGIN_RETRIES:
                     await self._ensure_mepas_token(failed_generation=token_gen)
@@ -1246,24 +1271,29 @@ class CezDistribuceApiClient:
 
             if status >= 400:
                 raise CezApiError(
-                    f"HTTP {status} pro {url}: {text[:300]}", status_code=status
+                    f"HTTP {status} pro {_safe_endpoint(url)}: {_safe_error_preview(text, 200)}",
+                    status_code=status,
                 )
 
             try:
                 return json.loads(text)
             except json.JSONDecodeError as err:
                 raise CezApiError(
-                    f"Neplatná JSON odpověď z {url}: {text[:200]!r}"
+                    f"Neplatná JSON odpověď z {_safe_endpoint(url)}: {_safe_error_preview(text, 200)!r}"
                 ) from err
 
-        detail = f" Poslední odpověď HTTP {last_status}: {last_body[:300]!r}" if last_status else ""
+        detail = (
+            f" Poslední odpověď HTTP {last_status}: {_safe_error_preview(last_body, 200)!r}"
+            if last_status
+            else ""
+        )
         if last_status == 403:
             raise CezMepasForbiddenError(
-                f"Nepodařilo se získat data z: {url} "
+                f"Nepodařilo se získat data z: {_safe_endpoint(url)} "
                 f"(MEPAS/AWS Gateway odmítl přístup HTTP 403).{detail}"
             )
         raise CezApiError(
-            f"Nepodařilo se získat data z: {url} (MEPAS auth selhává opakovaně).{detail}",
+            f"Nepodařilo se získat data z: {_safe_endpoint(url)} (MEPAS auth selhává opakovaně).{detail}",
             status_code=last_status,
         )
 
@@ -1280,9 +1310,16 @@ class CezDistribuceApiClient:
     async def _anon_post(self, path: str, json: dict | None = None) -> Any:
         return await self._request_with_retry(authenticated=False, method="POST", path=path, json=json)
 
-    async def _read_json_response(self, resp: aiohttp.ClientResponse, url: str) -> Any:
+    async def _read_json_response(
+        self,
+        resp: aiohttp.ClientResponse,
+        url: str,
+        *,
+        redact_body: bool = False,
+    ) -> Any:
         """Načte JSON odpověď a převede nevalidní tělo na čitelnou API chybu."""
         text = await resp.text()
+        safe_url = _safe_endpoint(url)
         _LOGGER.debug(
             "ČEZ API odpověď: endpoint=%s HTTP=%d content_type=%s body_chars=%d redirects=%d",
             _safe_endpoint(str(resp.url)),
@@ -1292,27 +1329,40 @@ class CezDistribuceApiClient:
             len(resp.history),
         )
         if resp.status == 400 and any(m in text for m in _UID_REJECTED_MARKERS):
+            detail = "" if redact_body else f": {_safe_error_preview(text, 200)}"
             raise CezSupplyPointUidRejectedError(
-                f"HTTP 400 pro {_safe_endpoint(url)}: portál nezná UID odběrného "
-                f"místa (ZDIP-360): {text[:200]}"
+                f"HTTP 400 pro {safe_url}: portál nezná UID odběrného "
+                f"místa (ZDIP-360){detail}"
             )
         if resp.status >= 400:
+            detail = "" if redact_body else f": {_safe_error_preview(text, 200) or 'prázdná odpověď'}"
             raise CezApiError(
-                f"HTTP {resp.status} pro {url}: {text[:200] or 'prázdná odpověď'}",
+                f"HTTP {resp.status} pro {safe_url}{detail}",
                 status_code=resp.status,
             )
         content_type = resp.headers.get("Content-Type", "neznámý")
         if not text.strip():
             self._log_invalid_json_response(resp, text)
             raise _InvalidJsonResponse(
-                url, resp.status, content_type, "prázdná odpověď", empty_body=True
+                url,
+                resp.status,
+                content_type,
+                "prázdná odpověď",
+                empty_body=True,
+                redact_body=redact_body,
             )
         try:
             return json.loads(text)
         except json.JSONDecodeError as err:
             preview = text[:200].replace("\n", " ")
             self._log_invalid_json_response(resp, text)
-            raise _InvalidJsonResponse(url, resp.status, content_type, preview) from err
+            raise _InvalidJsonResponse(
+                url,
+                resp.status,
+                content_type,
+                preview,
+                redact_body=redact_body,
+            ) from err
 
     @staticmethod
     def _log_invalid_json_response(resp: aiohttp.ClientResponse, text: str) -> None:
@@ -1434,7 +1484,7 @@ class CezDistribuceApiClient:
             else:
                 return raw.get("data", raw) if isinstance(raw, dict) and "data" in raw else raw
 
-        raise CezApiError(f"Nepodařilo se získat data z: {url}")
+        raise CezApiError(f"Nepodařilo se získat data z: {_safe_endpoint(url)}")
 
     # ------------------------------------------------------------------
     # Veřejné metody API
@@ -1684,7 +1734,8 @@ class CezDistribuceApiClient:
                     transient_attempt += 1
                     continue
                 raise CezApiError(
-                    f"HTTP {status} pro {url}: {text[:300]}", status_code=status
+                    f"HTTP {status} pro {_safe_endpoint(url)}: {_safe_error_preview(text, 200)}",
+                    status_code=status,
                 )
 
             final_host = urllib.parse.urlparse(final_url).hostname
@@ -1705,7 +1756,8 @@ class CezDistribuceApiClient:
 
             if status >= 400:
                 raise CezApiError(
-                    f"HTTP {status} pro {url}: {text[:300]}", status_code=status
+                    f"HTTP {status} pro {_safe_endpoint(url)}: {_safe_error_preview(text, 200)}",
+                    status_code=status,
                 )
 
             stripped = text.lstrip().lower()
@@ -1740,7 +1792,7 @@ class CezDistribuceApiClient:
                     auth_attempt += 1
                     continue
                 raise CezApiError(
-                    f"Neplatná JSON odpověď z PND portálu ({_safe_endpoint(url)}): {text[:200]!r}",
+                    f"Neplatná JSON odpověď z PND portálu ({_safe_endpoint(url)}): {_safe_error_preview(text, 200)!r}",
                     status_code=status,
                 ) from err
 

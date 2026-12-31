@@ -227,6 +227,50 @@ def _deserialize_dict_dates(
     return result
 
 
+def _mask_stat_id(stat_id: str, ean: str) -> str:
+    """Zamaskuje EAN uvnitř statistic_id pro bezpečné logování."""
+    return stat_id.replace(ean, mask_ean(ean)) if ean else stat_id
+
+
+def _sanitize_pnd_error(err: Exception, ean: str, partner: str) -> str:
+    """Odstraní EAN a partner ID z chybového textu pro diagnostiku a log."""
+    text = str(err or "")
+    if ean:
+        text = text.replace(ean, mask_ean(ean))
+    if partner:
+        text = text.replace(partner, "<redacted>")
+    return text
+
+
+async def async_remove_storage_for_ean(hass: HomeAssistant, ean: str) -> None:
+    """Odstraní všechna lokální Store úložiště a oznámení pro daný EAN."""
+    for version, suffix in (
+        (HDO_HISTORY_STORAGE_VERSION, "hdo_history"),
+        (PND_STATE_STORAGE_VERSION, "pnd_state"),
+        (PORTAL_CACHE_STORAGE_VERSION, "portal_cache"),
+    ):
+        key = f"{DOMAIN}.{suffix}.{ean}"
+        try:
+            await Store(hass, version, key).async_remove()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug(
+                "Odstranění úložiště %s.%s.%s selhalo (%s).",
+                DOMAIN,
+                suffix,
+                mask_ean(ean),
+                err,
+            )
+    if persistent_notification is not None and hasattr(
+        persistent_notification, "async_dismiss"
+    ):
+        try:
+            persistent_notification.async_dismiss(
+                hass, f"{DOMAIN}_currency_mismatch_{ean}"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Koordinátor dat ČEZ Distribuce."""
 
@@ -254,6 +298,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         enable_costs: bool | None = None,
         pnd_device_set_id: str | int | None = None,
         pnd_electrometer_id: str | int | None = None,
+        config_entry: Any = None,
     ) -> None:
         self._client = client
         self._hdo_signal = hdo_signal or ""
@@ -290,6 +335,10 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._portal_cache_store: Store[dict[str, Any]] = Store(
             hass, PORTAL_CACHE_STORAGE_VERSION, f"{DOMAIN}.portal_cache.{ean}"
         )
+        self._hdo_store_dirty = False
+        self._pnd_store_dirty = False
+        self._portal_cache_dirty = False
+        self._portal_cache_snapshot: dict[str, Any] | None = None
         self._pnd_state_loaded = False
         self.cache_miss_reason: str | None = None
         self._defer_initial_pnd_sync = defer_initial_pnd_sync
@@ -370,11 +419,16 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_pnd_fetch: datetime | None = None
         self._last_gap_scan: datetime | None = None
 
+        coord_kwargs: dict[str, Any] = {
+            "name": DOMAIN,
+            "update_interval": timedelta(seconds=UPDATE_INTERVAL_SECONDS),
+        }
+        if config_entry is not None:
+            coord_kwargs["config_entry"] = config_entry
         super().__init__(
             hass,
             _LOGGER,
-            name=DOMAIN,
-            update_interval=timedelta(seconds=UPDATE_INTERVAL_SECONDS),
+            **coord_kwargs,
         )
         self._currency_mismatch: str | None = None
         self._sync_currency_guard()
@@ -504,6 +558,11 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._is_production:
             return self._enable_outages
         return self._enable_readings or self._enable_hdo or self._enable_outages
+
+    def trigger_reauth(self) -> None:
+        """Spustí re-autorizaci config entry, pokud byl předán callback."""
+        if callable(self._on_auth_failed):
+            self._on_auth_failed()
 
     def set_partner_and_anlage(self, partner: str, anlage: str) -> None:
         """Aktualizuje metadata potřebná pro hodinová data."""
@@ -643,10 +702,14 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _schedule_save_portal_cache(self, data: dict[str, Any]) -> None:
         """Odloženě uloží poslední portálová data pro rychlý start po restartu HA."""
         snapshot = dict(data)
-        self._portal_cache_store.async_delay_save(
-            lambda: self._build_portal_cache_payload(snapshot),
-            5,
-        )
+        self._portal_cache_snapshot = snapshot
+        self._portal_cache_dirty = True
+
+        def _payload() -> dict[str, Any]:
+            self._portal_cache_dirty = False
+            return self._build_portal_cache_payload(snapshot)
+
+        self._portal_cache_store.async_delay_save(_payload, 5)
 
     async def async_save_portal_cache_now(self, data: dict[str, Any] | None = None) -> None:
         """Okamžitě zapíše cache portálových dat na disk (pro jistotu i při rychlém restartu)."""
@@ -655,8 +718,40 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         try:
             await self._portal_cache_store.async_save(self._build_portal_cache_payload(target))
+            self._portal_cache_dirty = False
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Okamžité uložení cache portálových dat selhalo (%s).", err)
+
+    async def async_flush_stores(self) -> None:
+        """Okamžitě uloží rozpracovaná úložiště a zruší čekající async_delay_save."""
+        if self._hdo_store_dirty and self._hdo_history is not None:
+            try:
+                await self._hdo_store.async_save(
+                    {"signal": self._hdo_signal, "schedules": dict(self._hdo_history)}
+                )
+                self._hdo_store_dirty = False
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Flush HDO historie při unloadu selhal (%s).", err)
+        if self._pnd_store_dirty:
+            try:
+                await self._pnd_store.async_save(self._build_pnd_state_payload())
+                self._pnd_store_dirty = False
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Flush PND stavu při unloadu selhal (%s).", err)
+        if self._portal_cache_dirty:
+            target = (
+                self._portal_cache_snapshot
+                if self._portal_cache_snapshot is not None
+                else self.data
+            )
+            if isinstance(target, dict) and (target or not self.needs_portal_fetch):
+                try:
+                    await self._portal_cache_store.async_save(
+                        self._build_portal_cache_payload(target)
+                    )
+                    self._portal_cache_dirty = False
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("Flush cache portálu při unloadu selhal (%s).", err)
 
     def _restore_pnd_snapshot(self, snapshot: Any) -> bool:
         """Obnoví PND souhrny čistě z JSON cache bez jakéhokoliv dotazu do Recorderu."""
@@ -770,26 +865,33 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._pnd_electrometer_id is None and stored.get("pnd_electrometer_id") is not None:
             self._pnd_electrometer_id = stored["pnd_electrometer_id"]
 
+    def _build_pnd_state_payload(self) -> dict[str, Any]:
+        """Sestaví JSON payload pro uložení stavu PND synchronizace."""
+        return {
+            "last_pnd_fetch": (
+                self._last_pnd_fetch.isoformat() if self._last_pnd_fetch else None
+            ),
+            "last_gap_scan": (
+                self._last_gap_scan.isoformat() if self._last_gap_scan else None
+            ),
+            "first_timestamp": (
+                self.pnd_first_timestamp.isoformat()
+                if self.pnd_first_timestamp
+                else None
+            ),
+            "pnd_device_set_id": self._pnd_device_set_id,
+            "pnd_electrometer_id": self._pnd_electrometer_id,
+        }
+
     def _schedule_save_pnd_state(self) -> None:
         """Odloženě uloží časy PND synchronizace na disk (bez blokování startu)."""
-        self._pnd_store.async_delay_save(
-            lambda: {
-                "last_pnd_fetch": (
-                    self._last_pnd_fetch.isoformat() if self._last_pnd_fetch else None
-                ),
-                "last_gap_scan": (
-                    self._last_gap_scan.isoformat() if self._last_gap_scan else None
-                ),
-                "first_timestamp": (
-                    self.pnd_first_timestamp.isoformat()
-                    if self.pnd_first_timestamp
-                    else None
-                ),
-                "pnd_device_set_id": self._pnd_device_set_id,
-                "pnd_electrometer_id": self._pnd_electrometer_id,
-            },
-            60,
-        )
+        self._pnd_store_dirty = True
+
+        def _payload() -> dict[str, Any]:
+            self._pnd_store_dirty = False
+            return self._build_pnd_state_payload()
+
+        self._pnd_store.async_delay_save(_payload, 60)
 
     async def _async_hydrate_pnd_from_recorder(self, data: dict[str, Any]) -> None:
         """Rychle naplní PND senzory z lokálního Recorderu bez volání MEPAS."""
@@ -803,7 +905,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug(
                 "Rychlé načtení posledních statistik %s při startu selhalo (%s).",
-                statistic_id,
+                _mask_stat_id(statistic_id, self._ean),
                 err,
             )
             return
@@ -1276,8 +1378,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         ):
             _LOGGER.debug(
                 "Statistika %s pro %s je beze změny (%d bodů), přeskakuji zápis do Recorderu.",
-                statistic_id,
-                self._ean,
+                _mask_stat_id(statistic_id, self._ean),
+                mask_ean(self._ean),
                 len(statistics),
             )
             return final_sum
@@ -1291,8 +1393,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.debug(
             "Importuji %d bodů statistiky %s pro %s (konečná suma=%.4f)",
             len(statistics),
-            statistic_id,
-            self._ean,
+            _mask_stat_id(statistic_id, self._ean),
+            mask_ean(self._ean),
             final_sum,
         )
         async_add_external_statistics(self.hass, metadata, statistics)
@@ -1556,7 +1658,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.debug(
                     "Hodinová data pro %s jsou aktuální do %s (poslední dotaz %s), "
                     "přeskakuji zbytečný dotaz na MEPAS.",
-                    self._ean,
+                    mask_ean(self._ean),
                     self.last_pnd_timestamp.isoformat(),
                     self._last_pnd_fetch.isoformat(),
                 )
@@ -1599,8 +1701,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     _LOGGER.info(
                         "Statistiky VT/NT (%s, %s) zatím neexistují - spouštím "
                         "jednorázové zpětné doplnění 15min dat od %s.",
-                        vt_stat_id,
-                        nt_stat_id,
+                        _mask_stat_id(vt_stat_id, self._ean),
+                        _mask_stat_id(nt_stat_id, self._ean),
                         dt_util.as_local(fetch_start).isoformat(),
                     )
         else:
@@ -1610,7 +1712,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Žádné dřívější statistiky pro %s - zkouším dohledat historii "
                 "až %d let zpátky (kolik reálně existuje, závisí na tom, "
                 "odkdy máš chytrý elektroměr).",
-                statistic_id,
+                _mask_stat_id(statistic_id, self._ean),
                 MAX_BACKFILL_YEARS,
             )
 
@@ -1686,8 +1788,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Stažení 15min dat (assemblyCode=%s) pro %s selhalo (%s) - "
                 "zkouším záložní hodinová data (assemblyCode=%s).",
                 used_assembly_code,
-                self._ean,
-                chunk_errors[-1],
+                mask_ean(self._ean),
+                _sanitize_pnd_error(chunk_errors[-1], self._ean, self._partner),
                 PND_ASSEMBLY_HOURLY,
             )
             used_assembly_code = PND_ASSEMBLY_HOURLY
@@ -1755,18 +1857,17 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # issue #24 - "Nemam eventu"). Bez tohoto varování to bylo
                 # vidět jen v DEBUG logu, takže si toho uživatel běžně nevšiml.
                 _LOGGER.warning(
-                    "Import hodinových dat (ean=%s, partner=%s, "
+                    "Import hodinových dat (ean=%s, "
                     "assemblyCode=%s, %s) selhal pro všech %d stažených "
                     "oken - statistika '%s' se v tomto cyklu "
                     "nevytvoří/neaktualizuje. Poslední chyba: %s "
                     "(viz i pnd/status výše v logu - issue #30).",
-                    self._ean,
-                    self._partner,
+                    mask_ean(self._ean),
                     used_assembly_code,
                     "výroba" if self._is_production else "spotřeba",
                     len(chunk_errors),
-                    statistic_id,
-                    chunk_errors[-1],
+                    _mask_stat_id(statistic_id, self._ean),
+                    _sanitize_pnd_error(chunk_errors[-1], self._ean, self._partner),
                 )
             return False
 
@@ -1785,7 +1886,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "pnd/data pro %s (assemblyCode=%s): krok dat podle časových "
                 "značek je %d min, ne předpokládaných %d min - používám "
                 "odvozenou hodnotu (issue #24).",
-                self._ean,
+                mask_ean(self._ean),
                 used_assembly_code,
                 interval_minutes,
                 expected_interval,
@@ -1794,7 +1895,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             _LOGGER.debug(
                 "pnd/data souhrn pro %s (assemblyCode=%s, okno %s .. %s): %s",
-                self._ean,
+                mask_ean(self._ean),
                 used_assembly_code,
                 fetch_start.isoformat(),
                 fetch_end.isoformat(),
@@ -1818,7 +1919,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Ořezán souvislý 'ocas' %d nulových (zatím neúplných) "
                 "záznamů z konce pro %s.",
                 trimmed,
-                self._ean,
+                mask_ean(self._ean),
             )
         if not hourly_buckets:
             return False
@@ -1935,7 +2036,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.debug(
                 "Přeskakuji zápis statistik VT/NT a nákladů pro %s - zatím "
                 "chybí plán HDO z portálu.",
-                self._ean,
+                mask_ean(self._ean),
             )
             return True
 
@@ -2496,7 +2597,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "Statistika %s má díru starší než %d dní (od %s: %d chybějících "
             "hodin, %d hodin s nulovou spotřebou) - stahuji hodinová data "
             "znovu od tohoto okamžiku (issue #40).",
-            statistic_id,
+            _mask_stat_id(statistic_id, self._ean),
             PND_TRAILING_SAFETY_DAYS,
             dt_util.as_local(gap_start).isoformat(),
             missing,
@@ -2960,10 +3061,13 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         fresh = extract_signal_schedules(signals_data, self._hdo_signal)
         today = dt_util.as_local(dt_util.utcnow()).date()
         if merge_schedule_history(self._hdo_history, fresh, today):
-            self._hdo_store.async_delay_save(
-                lambda: {"signal": self._hdo_signal, "schedules": dict(self._hdo_history or {})},
-                60,
-            )
+            self._hdo_store_dirty = True
+
+            def _hdo_payload() -> dict[str, Any]:
+                self._hdo_store_dirty = False
+                return {"signal": self._hdo_signal, "schedules": dict(self._hdo_history or {})}
+
+            self._hdo_store.async_delay_save(_hdo_payload, 60)
             _LOGGER.debug(
                 "Plán HDO uložen: %d dní (%s .. %s).",
                 len(self._hdo_history),
@@ -3145,58 +3249,56 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except CezInvalidCredentialsError:
             raise
         except Exception as err:  # noqa: BLE001
+            sanitized_err = _sanitize_pnd_error(err, self._ean, self._partner)
             _LOGGER.warning(
-                "pnd/status/%s selhalo (%s) - nelze zjistit, jaké assemblyCode "
-                "kódy ČEZ pro tohoto partnera nabízí (issue #30, EAN %s).",
-                self._partner,
-                err,
-                self._ean,
+                "pnd/status pro EAN %s selhalo (%s) - nelze zjistit, jaké assemblyCode "
+                "kódy ČEZ nabízí (issue #30).",
+                mask_ean(self._ean),
+                sanitized_err,
             )
-            self.pnd_status_info = {"error": str(err)}
+            self.pnd_status_info = {"error": sanitized_err}
             return
 
         codes_found = _extract_assembly_codes(status)
         code_offered = self._assembly_code in codes_found if codes_found else None
+        daily_offered = bool(codes_found) and PND_ASSEMBLY_DAILY_REGISTERS in codes_found
+        measurement_types = _extract_measurement_types(status)
         self.pnd_status_info = {
-            "partner": self._partner,
             "assembly_code_used": self._assembly_code,
             "codes_found": codes_found,
             "assembly_code_offered": code_offered,
+            "daily_registers_offered": daily_offered,
+            "measurement_types": measurement_types,
         }
 
+        top_keys = sorted(str(k) for k in status.keys()) if isinstance(status, dict) else []
+        supply_point_list = (
+            status.get("supplyPointList") if isinstance(status, dict) else None
+        )
+        supply_point_count = (
+            len(supply_point_list) if isinstance(supply_point_list, list) else 0
+        )
         _LOGGER.debug(
-            "pnd/status/%s (EAN=%s, %s): používaný "
-            "assemblyCode=%s, nalezené kódy v odpovědi=%s, používaný kód "
-            "nabízen=%s.",
-            self._partner,
-            self._ean,
+            "pnd/status (EAN=%s, %s): používaný assemblyCode=%s, nalezené kódy=%s, "
+            "používaný kód nabízen=%s, top_keys=%s, supply_point_count=%d, "
+            "measurement_types=%s.",
+            mask_ean(self._ean),
             "výroba" if self._is_production else "spotřeba",
             self._assembly_code,
             codes_found if codes_found is not None else "nerozpoznáno ze schématu odpovědi",
             code_offered,
+            top_keys,
+            supply_point_count,
+            measurement_types,
         )
-        # Syrová odpověď zvlášť (i kdyby výše extrakce podle klíče
-        # "assembly*" nic nenašla, protože neznáme přesné schéma) - ať má
-        # člověk čtoucí log kompletní podklad, ne jen náš (možná chybný)
-        # výklad (issue #30).
-        _LOGGER.debug(
-            "pnd/status/%s syrová odpověď (zkráceno na 4000 znaků): %s",
-            self._partner,
-            json.dumps(status, ensure_ascii=False, default=str)[:4000],
-        )
-
-        daily_offered = bool(codes_found) and PND_ASSEMBLY_DAILY_REGISTERS in codes_found
-        self.pnd_status_info["daily_registers_offered"] = daily_offered
-        self.pnd_status_info["measurement_types"] = _extract_measurement_types(status)
 
         if codes_found and not code_offered:
             _LOGGER.warning(
-                "ČEZ pro partnera %s (EAN %s) v pnd/status NEnabízí "
+                "ČEZ pro EAN %s v pnd/status NEnabízí "
                 "assemblyCode %s, který integrace používá pro %s - dálkový "
                 "odečet pro tuhle granularitu/registr zřejmě není na tomto "
                 "účtu aktivovaný (issue #30). Nabízené kódy: %s.",
-                self._partner,
-                self._ean,
+                mask_ean(self._ean),
                 self._assembly_code,
                 "výrobu" if self._is_production else "spotřebu",
                 codes_found,
