@@ -211,7 +211,7 @@ def _install_stubs() -> dict[str, Any]:
     ha_loader = types.ModuleType("homeassistant.loader")
 
     async def _fake_async_get_integration(_hass, _domain):
-        return types.SimpleNamespace(version="1.4.2")
+        return types.SimpleNamespace(version="1.4.3")
 
     ha_loader.async_get_integration = _fake_async_get_integration
     _put("homeassistant.loader", ha_loader)
@@ -346,6 +346,30 @@ def _install_stubs() -> dict[str, Any]:
     ha_entity.DeviceInfo = dict
     ha_entity.EntityCategory = types.SimpleNamespace(DIAGNOSTIC="diagnostic")
     _put("homeassistant.helpers.entity", ha_entity)
+
+    ha_selector = types.ModuleType("homeassistant.helpers.selector")
+
+    class _FakeDateSelector:
+        pass
+
+    class _FakeTextSelectorType(StrEnum):
+        PASSWORD = "password"
+        TEXT = "text"
+
+    class _FakeTextSelectorConfig:
+        def __init__(self, *, type: Any = _FakeTextSelectorType.TEXT, **_kwargs) -> None:
+            self.type = type
+
+    class _FakeTextSelector:
+        def __init__(self, config: Any = None) -> None:
+            self.config = config
+
+    ha_selector.DateSelector = _FakeDateSelector
+    ha_selector.TextSelector = _FakeTextSelector
+    ha_selector.TextSelectorConfig = _FakeTextSelectorConfig
+    ha_selector.TextSelectorType = _FakeTextSelectorType
+    ha_helpers.selector = ha_selector
+    _put("homeassistant.helpers.selector", ha_selector)
 
     ha_ep = types.ModuleType("homeassistant.helpers.entity_platform")
     ha_ep.AddEntitiesCallback = Any
@@ -2174,10 +2198,11 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
             "partner": "0012345678",
             "assembly_code_used": "03",
             "codes_found": ["03", "05"],
+            "error": "HTTP 403 pro .../pnd/status/0012345678",
         }
         entry = _FakeEntry(
             entry_id="entry-diag",
-            title=f"ČEZ {ean}",
+            title=f"Dlouhá 123, 110 00 Praha 1 ({ean})",
             data={
                 self.cez_const.CONF_USERNAME: "jan.novak@example.cz",
                 self.cez_const.CONF_PASSWORD: "super-secret-password",
@@ -2199,11 +2224,14 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("secret-uid", dumped)
         self.assertNotIn("0012345678", dumped)
         self.assertNotIn("0098765432", dumped)
+        self.assertNotIn("title", payload["entry"])
+        self.assertNotIn("Dlouhá", dumped)
+        self.assertNotIn("Praha", dumped)
         self.assertEqual(payload["entry"]["ean_masked"], "8591**********6789")
         self.assertEqual(payload["coordinator"]["hdo_history"]["days_stored"], 2)
         self.assertEqual(payload["coordinator"]["price_schedule_periods"], 1)
         self.assertFalse(hasattr(diag_mod, "_integration_version"))
-        self.assertEqual(payload["integration"]["version"], "1.4.2")
+        self.assertEqual(payload["integration"]["version"], "1.4.3")
 
     async def test_mepas_proactive_jwt_expiry_refresh(self) -> None:
         """MEPAS klient proaktivně obnoví token před vypršením JWT `exp`."""
@@ -2875,6 +2903,233 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(summary["cost_vt"], 192.0, places=2)
         self.assertAlmostEqual(summary["cost_nt"], 0.0, places=2)
         self.assertAlmostEqual(summary["cost_total"], 192.0, places=2)
+
+    async def test_config_flow_password_fields_use_password_selector(self) -> None:
+        """Heslo ve user, reauth_confirm i reconfigure používá PASSWORD TextSelector."""
+        sel = sys.modules["homeassistant.helpers.selector"]
+        user_pw = self.cez_flow.STEP_USER_DATA_SCHEMA[self.cez_const.CONF_PASSWORD]
+        self.assertIsInstance(user_pw, sel.TextSelector)
+        self.assertEqual(user_pw.config.type, sel.TextSelectorType.PASSWORD)
+
+        flow = self.cez_flow.CezDistribuceConfigFlow()
+        entry = _FakeEntry(
+            data={
+                self.cez_const.CONF_USERNAME: "u@example.cz",
+                self.cez_const.CONF_EAN: "859182400123456789",
+            }
+        )
+        flow._get_reauth_entry = lambda: entry  # type: ignore[method-assign]
+        flow._get_reconfigure_entry = lambda: entry  # type: ignore[method-assign]
+        flow.async_show_form = lambda **kwargs: {"type": "form", **kwargs}  # type: ignore[method-assign]
+
+        reauth_form = await flow.async_step_reauth_confirm(None)
+        reauth_pw = reauth_form["data_schema"][self.cez_const.CONF_PASSWORD]
+        self.assertIsInstance(reauth_pw, sel.TextSelector)
+        self.assertEqual(reauth_pw.config.type, sel.TextSelectorType.PASSWORD)
+
+        reconf_form = await flow.async_step_reconfigure(None)
+        reconf_pw = reconf_form["data_schema"][self.cez_const.CONF_PASSWORD]
+        self.assertIsInstance(reconf_pw, sel.TextSelector)
+        self.assertEqual(reconf_pw.config.type, sel.TextSelectorType.PASSWORD)
+
+    async def test_mepas_login_invalid_credentials_and_token_response_redaction(self) -> None:
+        """login_mepas vyhodí CezInvalidCredentialsError při vrácení formuláře a neloguje tokeny."""
+        import json
+
+        class _FakeNode:
+            def __init__(self, attrs: dict[str, Any]):
+                self._attrs = attrs
+
+            def get(self, key: str, default=None):
+                return self._attrs.get(key, default)
+
+        class _FakeSoup:
+            def __init__(self, html: str, _parser: str = "html.parser"):
+                self._html = html
+
+            def find(self, tag: str, attrs: dict[str, Any] | None = None):
+                if attrs and attrs.get("name") == "execution" and 'name="execution"' in self._html:
+                    return _FakeNode({"name": "execution", "value": "exec-1"})
+                if attrs and attrs.get("type") == "password" and 'type="password"' in self._html:
+                    return _FakeNode({"type": "password", "name": "password"})
+                return None
+
+        class _FakeResp:
+            def __init__(self, status: int, body: str, url: str, headers: dict[str, str] | None = None):
+                self.status = status
+                self._body = body
+                self.url = url
+                self.headers = headers or {"Content-Type": "text/html"}
+                self.history = ()
+
+            async def text(self) -> str:
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        login_form_html = (
+            '<form id="fm1"><input name="execution" value="exec-1">'
+            '<input type="password" name="password"></form>'
+        )
+
+        class _ScriptedMepasSession:
+            def __init__(self, mode: str) -> None:
+                self._mode = mode
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return None
+
+            def get(self, url: str, **_kwargs):
+                if "/oidc/authorize" in url:
+                    return _FakeResp(
+                        302,
+                        "",
+                        url,
+                        {"Location": "https://mepas.cez.cz/cas/login?service=x"},
+                    )
+                if "/cas/login" in url:
+                    return _FakeResp(200, login_form_html, url)
+                raise AssertionError(f"Unexpected GET {url}")
+
+            def post(self, url: str, **_kwargs):
+                if "/cas/login" in url:
+                    if self._mode == "bad_pw_401":
+                        return _FakeResp(401, login_form_html, url)
+                    if self._mode == "bad_pw_200":
+                        return _FakeResp(200, login_form_html, url)
+                    return _FakeResp(
+                        302,
+                        "",
+                        url,
+                        {"Location": "cda://validation/?code=secret-auth-code"},
+                    )
+                if "/accessToken" in url:
+                    return _FakeResp(
+                        200,
+                        json.dumps(
+                            {
+                                "id_token": "SECRET-ID-JWT",
+                                "refresh_token": "SECRET-REFRESH-TOKEN",
+                            }
+                        ),
+                        url,
+                        {"Content-Type": "application/json"},
+                    )
+                raise AssertionError(f"Unexpected POST {url}")
+
+        aiohttp_mod = sys.modules["aiohttp"]
+        orig_session = aiohttp_mod.ClientSession
+        orig_bs = self.cez_api.BeautifulSoup
+        self.cez_api.BeautifulSoup = _FakeSoup  # type: ignore[assignment]
+        try:
+            client = self.cez_api.CezDistribuceApiClient("u@e.cz", "wrong-pw")
+
+            for mode in ("bad_pw_401", "bad_pw_200"):
+                aiohttp_mod.ClientSession = lambda **_kw: _ScriptedMepasSession(mode)
+                with self.assertRaises(self.cez_api.CezInvalidCredentialsError):
+                    await client.login_mepas()
+
+            aiohttp_mod.ClientSession = lambda **_kw: _ScriptedMepasSession("no_access_token")
+            with self.assertRaises(self.cez_api.CezAuthError) as ctx:
+                await client.login_mepas()
+            self.assertNotIsInstance(ctx.exception, self.cez_api.CezInvalidCredentialsError)
+            msg = str(ctx.exception)
+            self.assertIn("id_token", msg)
+            self.assertIn("refresh_token", msg)
+            self.assertNotIn("SECRET-ID-JWT", msg)
+            self.assertNotIn("SECRET-REFRESH-TOKEN", msg)
+        finally:
+            aiohttp_mod.ClientSession = orig_session
+            self.cez_api.BeautifulSoup = orig_bs  # type: ignore[assignment]
+
+    async def test_coordinator_mepas_invalid_credentials_raises_auth_failed(self) -> None:
+        """Neplatné heslo v MEPAS vyvolá ConfigEntryAuthFailed bez fallbacku a opakování."""
+        ha_exc = sys.modules["homeassistant.exceptions"]
+        cez_api_ref = self.cez_api
+
+        class _AuthFailClient(_FakeApiClient):
+            def __init__(self) -> None:
+                super().__init__([], status_codes=["03", "05"])
+                self.portal_fallback_calls = 0
+
+            async def get_pnd_data(self, partner, ean, date_from, date_to, assembly_code):
+                self.pnd_calls += 1
+                self.requested_assembly_codes.append(assembly_code)
+                raise cez_api_ref.CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
+
+            async def get_pnd_portal_profile(self, *args, **kwargs):
+                self.portal_fallback_calls += 1
+                raise AssertionError("PND fallback nesmí běžet při neplatném hesle")
+
+        # 1. Výrobní odběrné místo (om_type="V")
+        prod_client = _AuthFailClient()
+        prod_coord = self.cez_coord.CezDistribuceCoordinator(
+            _FakeHass(_FakeRecorder()),
+            prod_client,
+            ean="859182400100000111",
+            uid="u-v",
+            partner="p-v",
+            anlage="a-v",
+            om_type="V",
+            enable_outages=False,
+            enable_pnd=True,
+        )
+        with self.assertRaises(ha_exc.ConfigEntryAuthFailed):
+            await prod_coord._async_update_data()
+        self.assertEqual(prod_client.pnd_calls, 1)
+        self.assertEqual(prod_client.portal_fallback_calls, 0)
+
+        # 2. Spotřební OM s vypnutými odečty i HDO
+        cons_client = _AuthFailClient()
+        cons_coord = self.cez_coord.CezDistribuceCoordinator(
+            _FakeHass(_FakeRecorder()),
+            cons_client,
+            ean="859182400100000222",
+            uid="u-s",
+            partner="p-s",
+            anlage="a-s",
+            enable_hdo=False,
+            enable_readings=False,
+            enable_outages=False,
+            enable_pnd=True,
+        )
+        with self.assertRaises(ha_exc.ConfigEntryAuthFailed):
+            await cons_coord._async_update_data()
+        self.assertEqual(cons_client.pnd_calls, 1)
+        self.assertEqual(cons_client.requested_assembly_codes, ["03"])
+        self.assertEqual(cons_client.portal_fallback_calls, 0)
+
+        # 3. Pozadí (async_sync_pnd_in_background) spustí callback on_auth_failed
+        reauth_called = 0
+
+        def _on_auth_failed() -> None:
+            nonlocal reauth_called
+            reauth_called += 1
+
+        bg_client = _AuthFailClient()
+        bg_coord = self.cez_coord.CezDistribuceCoordinator(
+            _FakeHass(_FakeRecorder()),
+            bg_client,
+            ean="859182400100000333",
+            uid="u-bg",
+            partner="p-bg",
+            anlage="a-bg",
+            om_type="V",
+            enable_outages=False,
+            enable_pnd=True,
+            on_auth_failed=_on_auth_failed,
+        )
+        await bg_coord.async_sync_pnd_in_background()
+        self.assertEqual(reauth_called, 1)
+        self.assertEqual(bg_client.pnd_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

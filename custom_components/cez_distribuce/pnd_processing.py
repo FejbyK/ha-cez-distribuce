@@ -704,6 +704,7 @@ async def fetch_pnd_chunked(
     max_interval_days: int,
     on_chunk_error: Any = None,
     stop_on_forbidden: bool = False,
+    fatal_exceptions: tuple[type[BaseException], ...] = (),
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Stáhne /pnd/data v částech <= max_interval_days (tvrdý limit API -
     ověřeno: 366 dní projde, 367 ne).
@@ -732,6 +733,11 @@ async def fetch_pnd_chunked(
                 assembly_code=assembly_code,
             )
         except Exception as err:  # noqa: BLE001 - typ chyby je na volajícím
+            if (
+                (fatal_exceptions and isinstance(err, fatal_exceptions))
+                or getattr(err, "is_invalid_credentials", False)
+            ):
+                raise
             if on_chunk_error:
                 on_chunk_error(chunk_start, chunk_end, err)
             if (

@@ -12,15 +12,17 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.util import dt as dt_util
 
+from homeassistant.helpers.selector import (
+    DateSelector,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
+
 try:
     from homeassistant.data_entry_flow import section as flow_section
 except ImportError:
     flow_section = None  # type: ignore[assignment]
-
-try:
-    from homeassistant.helpers import selector
-except ImportError:
-    selector = None  # type: ignore[assignment]
 
 try:
     from homeassistant.util.ssl import get_default_context
@@ -82,10 +84,14 @@ from .pricing import (
 
 _LOGGER = logging.getLogger(__name__)
 
+PASSWORD_SELECTOR = TextSelector(
+    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+)
+
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_USERNAME): str,
-        vol.Required(CONF_PASSWORD): str,
+        vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR,
     }
 )
 
@@ -117,10 +123,8 @@ def _hass_currency(hass: Any) -> str:
 
 
 def _date_field_validator() -> Any:
-    """Kalendářový selektor data v HA UI, se zálohou na textový řetězec v testech."""
-    if selector is not None and hasattr(selector, "DateSelector"):
-        return selector.DateSelector()
-    return str
+    """Kalendářový selektor data v HA UI."""
+    return DateSelector()
 
 
 def _entry_feature_enabled(
@@ -518,7 +522,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     )
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR}),
             description_placeholders={"username": entry.data[CONF_USERNAME]},
             errors=errors,
         )
@@ -579,7 +583,7 @@ class CezDistribuceConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     vol.Required(
                         CONF_USERNAME, default=entry.data.get(CONF_USERNAME, "")
                     ): str,
-                    vol.Required(CONF_PASSWORD): str,
+                    vol.Required(CONF_PASSWORD): PASSWORD_SELECTOR,
                 }
             ),
             description_placeholders={"ean": entry.data.get(CONF_EAN, "")},

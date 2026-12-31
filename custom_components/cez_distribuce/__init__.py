@@ -467,6 +467,12 @@ async def _async_background_startup(
             await _async_enrich_partner_and_anlage(hass, entry, client, coordinator, uid)
     except asyncio.CancelledError:
         raise
+    except ConfigEntryAuthFailed as err:
+        _LOGGER.warning("Přihlášení do ČEZ selhalo (%s); spouštím re-autorizaci.", err)
+        start_reauth = getattr(entry, "async_start_reauth", None)
+        if callable(start_reauth):
+            start_reauth(hass)
+        return
     except Exception:  # noqa: BLE001
         _LOGGER.exception("Úvodní aktualizace ČEZ na pozadí selhala.")
         return
@@ -571,6 +577,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         price_production=price_production,
         price_schedule=price_schedule,
         on_uid_changed=_store_new_uid,
+        on_auth_failed=lambda: (
+            entry.async_start_reauth(hass)
+            if callable(getattr(entry, "async_start_reauth", None))
+            else None
+        ),
         defer_initial_pnd_sync=bool(enable_pnd and partner and anlage),
         enable_hdo=enable_hdo,
         enable_readings=enable_readings,

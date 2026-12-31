@@ -72,7 +72,6 @@ async def async_get_config_entry_diagnostics(
     coordinator = (hass.data.get(DOMAIN) or {}).get(entry.entry_id)
     raw_ean = str(getattr(entry, "data", {}).get(CONF_EAN, ""))
     masked_ean = mask_ean(raw_ean)
-    masked_title = _mask_eans_in_text(getattr(entry, "title", ""))
 
     config_obj = getattr(hass, "config", None)
     ha_info = {
@@ -85,7 +84,6 @@ async def async_get_config_entry_diagnostics(
     entry_info = {
         "entry_id": getattr(entry, "entry_id", None),
         "version": getattr(entry, "version", 1),
-        "title": masked_title,
         "ean_masked": masked_ean,
         "data": async_redact_data(dict(getattr(entry, "data", {})), TO_REDACT),
         "options": async_redact_data(dict(getattr(entry, "options", {})), TO_REDACT),
@@ -100,6 +98,16 @@ async def async_get_config_entry_diagnostics(
             if isinstance(coordinator.pnd_status_info, dict)
             else None
         )
+        if isinstance(pnd_status, dict) and isinstance(pnd_status.get("error"), str):
+            sanitized_error = _mask_eans_in_text(pnd_status["error"])
+            for secret_partner in (
+                getattr(entry, "data", {}).get(CONF_PARTNER),
+                getattr(coordinator, "_partner", None),
+            ):
+                partner_str = str(secret_partner or "").strip()
+                if partner_str:
+                    sanitized_error = sanitized_error.replace(partner_str, "**REDACTED**")
+            pnd_status["error"] = sanitized_error
         monthly = coordinator.monthly_consumption or {}
         last_day = coordinator.last_day_consumption or {}
         estimate = coordinator.meter_estimate or {}

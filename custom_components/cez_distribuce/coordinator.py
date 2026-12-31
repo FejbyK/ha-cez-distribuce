@@ -245,6 +245,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         price_production: float = DEFAULT_PRICE_PRODUCTION,
         price_schedule: list[dict[str, Any]] | None = None,
         on_uid_changed: Callable[[str], None] | None = None,
+        on_auth_failed: Callable[[], None] | None = None,
         defer_initial_pnd_sync: bool = False,
         enable_hdo: bool = DEFAULT_ENABLE_HDO,
         enable_readings: bool = DEFAULT_ENABLE_READINGS,
@@ -296,6 +297,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Uloží nově dohledané UID do config entry (issue #43) - viz
         # _async_fetch_readings.
         self._on_uid_changed = on_uid_changed
+        self._on_auth_failed = on_auth_failed
         self._ean = ean
         self._uid = uid
         self._partner = partner
@@ -851,6 +853,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async with self._pnd_lock:
             try:
                 updated = await self._async_update_pnd_statistics(data.get(DATA_SIGNALS))
+            except CezInvalidCredentialsError as err:
+                raise ConfigEntryAuthFailed(str(err)) from err
             except Exception:  # noqa: BLE001
                 _LOGGER.exception(
                     "Import hodinové spotřeby (pnd/data) selhal "
@@ -890,6 +894,12 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.async_save_portal_cache_now(data)
         except asyncio.CancelledError:
             raise
+        except ConfigEntryAuthFailed as err:
+            _LOGGER.warning(
+                "Přihlášení k MEPAS/PND selhalo (%s); spouštím re-autorizaci.", err
+            )
+            if callable(self._on_auth_failed):
+                self._on_auth_failed()
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Úvodní synchronizace hodinových dat na pozadí selhala.")
 
@@ -1619,6 +1629,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Nikdy nesmí zablokovat/shodit reálný import dat.
         try:
             await self._async_log_pnd_status()
+        except CezInvalidCredentialsError:
+            raise
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Diagnostika pnd/status selhala (%s), pokračuji.", err)
 
@@ -1645,6 +1657,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             pnd_max_interval_days_for(used_assembly_code),
             on_chunk_error=_log_chunk_error,
             stop_on_forbidden=True,
+            fatal_exceptions=(CezInvalidCredentialsError,),
         )
 
         mepas_forbidden = any(
@@ -1689,6 +1702,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 pnd_max_interval_days_for(used_assembly_code),
                 on_chunk_error=_log_chunk_error,
                 stop_on_forbidden=True,
+                fatal_exceptions=(CezInvalidCredentialsError,),
             )
             mepas_forbidden = mepas_forbidden or any(
                 isinstance(err, CezMepasForbiddenError)
@@ -1713,14 +1727,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 portal_points, portal_unit = await self._async_fetch_pnd_portal_chunked(
                     fetch_start, fetch_end
                 )
-            except CezInvalidCredentialsError as err:
-                _LOGGER.warning(
-                    "Přihlášení k záložnímu PND portálu pro %s selhalo (%s); "
-                    "ostatní senzory zůstávají funkční.",
-                    mask_ean(self._ean),
-                    err,
-                )
-                portal_points, portal_unit = [], None
+            except CezInvalidCredentialsError:
+                raise
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning(
                     "Záložní stažení přes webový PND portál pro %s selhalo (%s); "
@@ -2238,11 +2246,14 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         masked,
                     )
                     return {**base_summary, "status": "skipped", "reason": "missing_metadata"}
-                await self._async_update_pnd_statistics(
-                    signals_data,
-                    force_fetch_start=start_utc,
-                    force_fetch_end=end_utc,
-                )
+                try:
+                    await self._async_update_pnd_statistics(
+                        signals_data,
+                        force_fetch_start=start_utc,
+                        force_fetch_end=end_utc,
+                    )
+                except CezInvalidCredentialsError as err:
+                    raise ConfigEntryAuthFailed(str(err)) from err
                 await self._async_update_monthly_consumption(signals_data)
                 if self.data is not None:
                     self.async_set_updated_data(self.data)
@@ -2378,11 +2389,14 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         masked,
                     )
                     return {**base_summary, "status": "skipped", "reason": "missing_metadata"}
-                await self._async_update_pnd_statistics(
-                    signals_data,
-                    force_fetch_start=start_utc,
-                    force_fetch_end=end_utc,
-                )
+                try:
+                    await self._async_update_pnd_statistics(
+                        signals_data,
+                        force_fetch_start=start_utc,
+                        force_fetch_end=end_utc,
+                    )
+                except CezInvalidCredentialsError as err:
+                    raise ConfigEntryAuthFailed(str(err)) from err
                 await self._async_update_meter_estimate((self.data or {}).get(DATA_READINGS))
                 cons_batch = _filter_batch(STATISTIC_CONSUMPTION)
                 summary = {
@@ -3128,6 +3142,8 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         try:
             status = await self._client.get_pnd_status(self._partner)
+        except CezInvalidCredentialsError:
+            raise
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning(
                 "pnd/status/%s selhalo (%s) - nelze zjistit, jaké assemblyCode "

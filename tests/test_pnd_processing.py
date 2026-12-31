@@ -383,6 +383,50 @@ class TestPndProcessing(unittest.TestCase):
         self.assertEqual(len(hourly), 2)
         self.assertAlmostEqual(hourly[h0 + timedelta(hours=1)], 0.0)
 
+    def test_fetch_pnd_chunked_raises_on_fatal_and_invalid_credentials(self) -> None:
+        import asyncio
+
+        class _FatalErr(Exception):
+            pass
+
+        class _InvalidCredsErr(Exception):
+            is_invalid_credentials = True
+
+        class _FailClient:
+            def __init__(self, exc: BaseException) -> None:
+                self._exc = exc
+                self.calls = 0
+
+            async def get_pnd_data(self, **_kwargs):
+                self.calls += 1
+                raise self._exc
+
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        end = datetime(2026, 10, 1, tzinfo=timezone.utc)
+
+        c_fatal = _FailClient(_FatalErr("stop now"))
+        with self.assertRaises(_FatalErr):
+            asyncio.run(
+                pnd.fetch_pnd_chunked(
+                    c_fatal,
+                    "p",
+                    "e",
+                    start,
+                    end,
+                    "03",
+                    90,
+                    fatal_exceptions=(_FatalErr,),
+                )
+            )
+        self.assertEqual(c_fatal.calls, 1)
+
+        c_creds = _FailClient(_InvalidCredsErr("bad pw"))
+        with self.assertRaises(_InvalidCredsErr):
+            asyncio.run(
+                pnd.fetch_pnd_chunked(c_creds, "p", "e", start, end, "03", 90)
+            )
+        self.assertEqual(c_creds.calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

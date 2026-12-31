@@ -110,6 +110,8 @@ class CezAuthError(Exception):
 class CezInvalidCredentialsError(CezAuthError):
     """Portál odmítl jméno/heslo - jediná chyba, která má spustit reauth."""
 
+    is_invalid_credentials = True
+
 
 class CezApiError(Exception):
     """Obecná chyba API."""
@@ -1004,7 +1006,9 @@ class CezDistribuceApiClient:
                 login_url = resp.headers.get("Location", "")
 
             if "/cas/login" not in login_url:
-                raise CezAuthError(f"MEPAS: neočekávaný redirect na {login_url!r}")
+                raise CezAuthError(
+                    f"MEPAS: neočekávaný redirect na {_safe_endpoint(login_url)!r}"
+                )
 
             async with s.get(login_url) as resp:
                 html = await resp.text()
@@ -1027,12 +1031,14 @@ class CezDistribuceApiClient:
             ) as resp:
                 if resp.status not in (301, 302, 303, 307, 308):
                     text = await resp.text()
-                    if not _is_login_form(text):
-                        _log_unexpected_page("MEPAS login POST", str(resp.url), resp.status, text)
-                    raise CezAuthError(
-                        f"MEPAS přihlášení selhalo, HTTP {resp.status}: "
-                        f"{text[:200]!r}"
-                    )
+                    text_lower = text.lower()
+                    if _is_login_form(text) or any(
+                        marker in text_lower
+                        for marker in ("nesprávné", "neplatné", "chybné", "incorrect")
+                    ):
+                        raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
+                    _log_unexpected_page("MEPAS login POST", str(resp.url), resp.status, text)
+                    raise CezAuthError(f"MEPAS přihlášení selhalo, HTTP {resp.status}.")
                 next_url = resp.headers.get("Location", "")
 
             # Následuj řetěz přesměrování (ticket -> zpět na oidc/authorize),
@@ -1043,25 +1049,26 @@ class CezDistribuceApiClient:
                 async with s.get(next_url, allow_redirects=False) as resp:
                     if resp.status not in (301, 302, 303, 307, 308):
                         text = await resp.text()
-                        raise CezAuthError(
-                            f"MEPAS: neočekávaný krok, HTTP {resp.status}: "
-                            f"{text[:200]!r}"
-                        )
+                        text_lower = text.lower()
+                        if _is_login_form(text) or any(
+                            marker in text_lower
+                            for marker in ("nesprávné", "neplatné", "chybné", "incorrect")
+                        ):
+                            raise CezInvalidCredentialsError("Nesprávné přihlašovací údaje.")
+                        raise CezAuthError(f"MEPAS: neočekávaný krok, HTTP {resp.status}.")
                     next_url = resp.headers.get("Location", "")
 
             if not next_url.startswith("cda://"):
                 raise CezAuthError(
-                    f"MEPAS: nedošli jsme k přesměrování s kódem. "
-                    f"Poslední URL: {next_url!r}"
+                    "MEPAS: nedošli jsme k přesměrování s kódem. "
+                    f"Poslední endpoint: {_safe_endpoint(next_url)!r}"
                 )
 
             parsed = urllib.parse.urlparse(next_url)
             query = urllib.parse.parse_qs(parsed.query)
             code = query.get("code", [None])[0]
             if not code:
-                raise CezAuthError(
-                    f"V přesměrování nebyl nalezen 'code'. Location: {next_url!r}"
-                )
+                raise CezAuthError("V přesměrování nebyl nalezen 'code'.")
 
             body = urllib.parse.urlencode(
                 {
@@ -1086,7 +1093,17 @@ class CezDistribuceApiClient:
             or token_body.get("access_token")
         )
         if not self._mepas_access_token:
-            raise CezAuthError(f"MEPAS token exchange nevrátil accessToken: {data}")
+            top_keys = sorted(str(k) for k in data.keys()) if isinstance(data, dict) else []
+            body_keys = (
+                sorted(str(k) for k in token_body.keys())
+                if isinstance(token_body, dict)
+                else []
+            )
+            keys_desc = body_keys if body_keys and body_keys != top_keys else top_keys
+            raise CezAuthError(
+                f"MEPAS token exchange nevrátil accessToken "
+                f"(typ={type(data).__name__}, klíče={keys_desc})."
+            )
 
         expires_in = token_body.get("expiresIn") or token_body.get("expires_in")
         exp_claim = _decode_jwt_claims(self._mepas_access_token).get("exp")
