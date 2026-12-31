@@ -189,7 +189,7 @@
   },
   "exceptions": {
     "invalid_date": {
-      "message": "Neplatná hodnota parametru '{field}' (očekáván formát RRRR-MM-DD)."
+      "message": "Neplatná hodnota parametru {field} (očekáván formát RRRR-MM-DD)."
     },
     "missing_date_pair": {
       "message": "Pro kalendářové období vyplňte oba parametry: start_date i end_date."

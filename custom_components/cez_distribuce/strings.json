@@ -189,7 +189,7 @@
   },
   "exceptions": {
     "invalid_date": {
-      "message": "Invalid date value for '{field}' (expected YYYY-MM-DD)."
+      "message": "Invalid date value for {field} (expected YYYY-MM-DD)."
     },
     "missing_date_pair": {
       "message": "Both 'start_date' and 'end_date' must be provided together."

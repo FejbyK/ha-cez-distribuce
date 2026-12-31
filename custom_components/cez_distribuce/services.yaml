@@ -1,6 +1,4 @@
 recalculate_statistics:
-  response:
-    optional: true
   fields:
     ean:
       required: false

@@ -106,8 +106,11 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR]
 
-if cv is not None and hasattr(cv, "config_entry_only_config_schema"):
-    CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+CONFIG_SCHEMA = (
+    cv.config_entry_only_config_schema(DOMAIN)
+    if cv is not None and hasattr(cv, "config_entry_only_config_schema")
+    else vol.Schema({})
+)
 
 _STR_VALIDATOR = cv.string if (cv is not None and hasattr(cv, "string")) else vol.Coerce(str)
 _BOOL_VALIDATOR = cv.boolean if (cv is not None and hasattr(cv, "boolean")) else bool

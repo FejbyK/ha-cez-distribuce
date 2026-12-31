@@ -4695,11 +4695,12 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(step_res["step_id"], "user")
         self.assertEqual(step_res["errors"]["base"], "hdo_load_failed")
 
-        # 12. services.yaml má response.optional: true a strings/en/cs mají shodu klíčů vč. exceptions/issues
+        # 12. services.yaml neobsahuje neplatný klíč response: (řeší ho SupportsResponse.OPTIONAL v Pythonu)
+        # a strings/en/cs mají shodu klíčů vč. exceptions/issues bez apostrofů kolem placeholderů
         svc_yaml = (_REPO_ROOT / "custom_components/cez_distribuce/services.yaml").read_text(
             encoding="utf-8"
         )
-        self.assertIn("response:\n    optional: true", svc_yaml)
+        self.assertNotIn("response:", svc_yaml)
         base_tr = _REPO_ROOT / "custom_components/cez_distribuce"
         tr_strings = json.loads((base_tr / "strings.json").read_text("utf-8"))
         tr_en = json.loads((base_tr / "translations/en.json").read_text("utf-8"))
@@ -4709,6 +4710,9 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         self.assertIn("issues", tr_strings)
         self.assertEqual(set(tr_strings["exceptions"]), set(tr_cs["exceptions"]))
         self.assertEqual(set(tr_strings["issues"]), set(tr_cs["issues"]))
+        self.assertNotIn("'{field}'", tr_strings["exceptions"]["invalid_date"]["message"])
+        self.assertNotIn("'{field}'", tr_cs["exceptions"]["invalid_date"]["message"])
+        self.assertTrue(hasattr(self.cez_init, "CONFIG_SCHEMA"))
 
     async def test_additional_pre_release_audit_fixes(self) -> None:
         """Ověří opravy nalezené při finální kontrole před HACS/Marketplace releasem."""
