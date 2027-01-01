@@ -441,6 +441,75 @@ class TestPndProcessing(unittest.TestCase):
             [(datetime(2026, 4, 1, 3, 0, tzinfo=timezone.utc), 1.25)],
         )
 
+    def test_infer_and_process_pnd_points_single_pass_and_summary(self) -> None:
+        start = datetime(2026, 4, 1, 10, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 4, 1, 13, 0, tzinfo=timezone.utc)
+        raw = [
+            {"time": "2026-04-01T10:15:00.000Z", "value": 2.0, "status": "OK"},
+            {"time": "2026-04-01T10:30:00.000Z", "value": 2.0, "status": "OK"},
+            {"time": "2026-04-01T10:45:00.000Z", "value": 2.0, "status": "OK"},
+            {"time": "2026-04-01T11:00:00.000Z", "value": 2.0, "status": "OK"},
+            {"time": "2026-04-01T11:15:00.000Z", "value": "NaN"},
+            {"time": "2026-04-01T11:30:00.000Z", "value": 0.0},
+            {"time": "2026-04-01T11:45:00.000Z", "value": 0.0},
+            {"time": "2026-04-01T12:00:00.000Z", "value": 0.0},
+        ]
+        # Verify timestamps are parsed at most once per entry in infer_and_process_pnd_points
+        parse_calls = 0
+        orig_parse = pnd._parse_pnd_utc_timestamp
+
+        def _counting_parse(val):
+            nonlocal parse_calls
+            parse_calls += 1
+            return orig_parse(val)
+
+        pnd._parse_pnd_utc_timestamp = _counting_parse
+        try:
+            interval, complete, hourly, trimmed = pnd.infer_and_process_pnd_points(
+                raw, "kW", 60, start, now
+            )
+        finally:
+            pnd._parse_pnd_utc_timestamp = orig_parse
+
+        self.assertEqual(parse_calls, len(raw))
+        self.assertEqual(interval, 15)
+        expected_interval = pnd.infer_interval_minutes(raw, fallback=60)
+        exp_complete, exp_hourly, exp_trimmed = pnd.process_pnd_points(
+            raw, "kW", expected_interval, start, now
+        )
+        self.assertEqual(interval, expected_interval)
+        self.assertEqual(complete, exp_complete)
+        self.assertEqual(hourly, exp_hourly)
+        self.assertEqual(trimmed, exp_trimmed)
+
+        # Verify parse_pnd_portal_timestamp_after parses naive datetime only once
+        naive_calls = 0
+        orig_naive = pnd.parse_pnd_portal_naive
+
+        def _counting_naive(val):
+            nonlocal naive_calls
+            naive_calls += 1
+            return orig_naive(val)
+
+        pnd.parse_pnd_portal_naive = _counting_naive
+        try:
+            ts = pnd.parse_pnd_portal_timestamp_after(
+                "25.10.2026 02:30", PRAGUE, None
+            )
+        finally:
+            pnd.parse_pnd_portal_naive = orig_naive
+        self.assertEqual(naive_calls, 1)
+        self.assertEqual(ts, datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc))
+
+        # Verify summarize_pnd_points fields
+        summary = pnd.summarize_pnd_points(raw)
+        self.assertEqual(summary["points"], len(raw))
+        self.assertEqual(summary["first_time"], "2026-04-01T10:15:00.000Z")
+        self.assertEqual(summary["last_time"], "2026-04-01T12:00:00.000Z")
+        self.assertEqual(summary["last_nonzero_time"], "2026-04-01T11:15:00.000Z")
+        self.assertEqual(summary["extra_fields"], {"status": 4})
+        self.assertEqual(summary["status_values"], {"status=OK": 4})
+
 
 if __name__ == "__main__":
     unittest.main()

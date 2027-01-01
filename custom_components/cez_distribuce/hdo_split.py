@@ -158,6 +158,7 @@ class ScheduleLookup:
 
     history: dict[str, str]
     _parsed: dict[date, list[tuple[int, int]]] = field(default_factory=dict, init=False)
+    _by_weekday: dict[int, list[date]] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         for key, casy in self.history.items():
@@ -166,6 +167,7 @@ class ScheduleLookup:
             except ValueError:
                 continue
             self._parsed[day] = parse_casy_segments(casy)
+            self._by_weekday.setdefault(day.weekday(), []).append(day)
 
     def __bool__(self) -> bool:
         return bool(self._parsed)
@@ -176,7 +178,7 @@ class ScheduleLookup:
             return None
         if day in self._parsed:
             return self._parsed[day], SOURCE_KNOWN
-        same_weekday = [d for d in self._parsed if d.weekday() == day.weekday()]
+        same_weekday = self._by_weekday.get(day.weekday())
         if same_weekday:
             best = min(same_weekday, key=lambda d: abs((d - day).days))
             return self._parsed[best], SOURCE_WEEKDAY
@@ -229,9 +231,13 @@ def split_hourly_consumption(
     if not lookup:
         return None
     split = TariffSplit()
+    day_cache: dict[date, tuple[list[tuple[int, int]], str] | None] = {}
     for start, kwh in hours:
         local = to_local(start)
-        found = lookup.segments_for(local.date())
+        local_day = local.date()
+        if local_day not in day_cache:
+            day_cache[local_day] = lookup.segments_for(local_day)
+        found = day_cache[local_day]
         if found is None:
             return None
         segments, source = found
@@ -243,8 +249,8 @@ def split_hourly_consumption(
         split.vt_kwh += vt
         split.nt_kwh += nt
         split.hours += 1
-        split.days_by_source.setdefault(source, set()).add(local.date())
-        day = split.daily.setdefault(local.date(), [0.0, 0.0])
+        split.days_by_source.setdefault(source, set()).add(local_day)
+        day = split.daily.setdefault(local_day, [0.0, 0.0])
         day[0] += vt
         day[1] += nt
     return split
@@ -277,6 +283,7 @@ def split_interval_consumption(
     result = HourlyTariffSplit()
     raw_total: dict[datetime, float] = {}
     raw_nt: dict[datetime, float] = {}
+    day_cache: dict[date, tuple[list[tuple[int, int]], str] | None] = {}
 
     for start, kwh in points:
         kwh = max(float(kwh), 0.0)
@@ -285,7 +292,10 @@ def split_interval_consumption(
 
         if lookup:
             local = to_local(start)
-            found = lookup.segments_for(local.date())
+            local_day = local.date()
+            if local_day not in day_cache:
+                day_cache[local_day] = lookup.segments_for(local_day)
+            found = day_cache[local_day]
             if found is None:
                 return None
             segments, source = found
@@ -293,7 +303,7 @@ def split_interval_consumption(
             end = min(minute + step, MINUTES_PER_DAY)
             nt_ratio = nt_minutes_in_range(segments, minute, end) / max(end - minute, 1)
             raw_nt[hour_start] = raw_nt.get(hour_start, 0.0) + kwh * nt_ratio
-            result.days_by_source.setdefault(source, set()).add(local.date())
+            result.days_by_source.setdefault(source, set()).add(local_day)
         else:
             raw_nt.setdefault(hour_start, 0.0)
 
@@ -330,16 +340,26 @@ def calculate_hourly_costs(
     cost_vt: dict[datetime, float] = {}
     cost_nt: dict[datetime, float] = {}
     cost_total: dict[datetime, float] = {}
+    day_prices: dict[date, tuple[float, float]] = {}
 
     for hour_start in sorted(set(hourly_vt) | set(hourly_nt)):
         if schedule:
-            local_dt = to_local(hour_start) if callable(to_local) else hour_start
-            p_vt, p_nt, _ = resolve_prices_for_date(
-                schedule,
-                local_dt,
-                fallback_vt=fallback_vt,
-                fallback_nt=fallback_nt,
+            local_day = (
+                to_local(hour_start).date()
+                if callable(to_local)
+                else hour_start.date()
             )
+            cached = day_prices.get(local_day)
+            if cached is None:
+                p_vt, p_nt, _ = resolve_prices_for_date(
+                    schedule,
+                    local_day,
+                    fallback_vt=fallback_vt,
+                    fallback_nt=fallback_nt,
+                )
+                cached = (p_vt, p_nt)
+                day_prices[local_day] = cached
+            p_vt, p_nt = cached
         else:
             p_vt, p_nt = fallback_vt, fallback_nt
         vt_val = round(max(hourly_vt.get(hour_start, 0.0), 0.0) * p_vt, precision)
@@ -363,15 +383,23 @@ def calculate_hourly_production_compensation(
     fallback_prod = max(float(price_production), 0.0)
     schedule = normalize_price_schedule(price_schedule) if price_schedule else []
     compensation: dict[datetime, float] = {}
+    day_prices: dict[date, float] = {}
 
     for hour_start in sorted(hourly_production):
         if schedule:
-            local_dt = to_local(hour_start) if callable(to_local) else hour_start
-            _, _, p_prod = resolve_prices_for_date(
-                schedule,
-                local_dt,
-                fallback_production=fallback_prod,
+            local_day = (
+                to_local(hour_start).date()
+                if callable(to_local)
+                else hour_start.date()
             )
+            p_prod = day_prices.get(local_day)
+            if p_prod is None:
+                _, _, p_prod = resolve_prices_for_date(
+                    schedule,
+                    local_day,
+                    fallback_production=fallback_prod,
+                )
+                day_prices[local_day] = p_prod
         else:
             p_prod = fallback_prod
         kwh = max(hourly_production.get(hour_start, 0.0), 0.0)
@@ -389,8 +417,12 @@ def count_schedule_sources(
     if not lookup:
         return 0, 0, 0
     days_by_source: dict[str, set[date]] = {}
+    seen_days: set[date] = set()
     for ts in timestamps:
         day = to_local(ts).date()
+        if day in seen_days:
+            continue
+        seen_days.add(day)
         found = lookup.segments_for(day)
         if found is None:
             continue

@@ -116,6 +116,13 @@ class _FakeHass:
         self.config = types.SimpleNamespace(currency=currency, language="cs")
         self.data: dict[str, Any] = {}
         self.services = _FakeServices()
+        self.executor_jobs = 0
+        self.executor_funcs: list[Any] = []
+
+    async def async_add_executor_job(self, func, *args):
+        self.executor_jobs += 1
+        self.executor_funcs.append(func)
+        return func(*args)
 
 
 class _FakeEntry:
@@ -4945,6 +4952,276 @@ class TestCoordinatorAndSensors(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TimeoutError):
             await tok_client.login()
         self.assertIsNone(tok_client._api_token)
+
+    async def test_pnd_statistics_offloads_processing_to_executor_and_guards_debug_summary(
+        self,
+    ) -> None:
+        """Těžké zpracování PND běží přes hass.async_add_executor_job a summarize jen při DEBUG."""
+        import logging
+
+        fixed_now = datetime(2026, 4, 16, 10, 0, tzinfo=PRAGUE)
+        self.dt_util._now_override = fixed_now
+        signals_data = {
+            "signals": [
+                {"signal": "a3b7dp01", "datum": "13.04.2026", "casy": "00:00-06:00"},
+                {"signal": "a3b7dp01", "datum": "14.04.2026", "casy": "00:00-06:00"},
+                {"signal": "a3b7dp01", "datum": "15.04.2026", "casy": "00:00-06:00"},
+            ]
+        }
+
+        # 1. Úvodní backfill: DEBUG vypnutý -> summarize_pnd_points se NEVOLÁ,
+        # celé čisté zpracování proběhne v 1 volání hass.async_add_executor_job!
+        recorder = _FakeRecorder()
+        hass = _FakeHass(recorder, currency="CZK")
+        day1 = _make_day_15min_values("2026-04-13", kw_value=2.0)
+        day2 = _make_day_15min_values("2026-04-14", kw_value=2.0)
+        client = _FakeApiClient(day1 + day2, signals=signals_data)
+        coord = self.cez_coord.CezDistribuceCoordinator(
+            hass,
+            client,
+            ean="859182400100000081",
+            uid="u-exec-1",
+            partner="p-exec-1",
+            anlage="a-exec-1",
+            hdo_signal="a3b7dp01",
+            price_vt=5.0,
+            price_nt=2.0,
+        )
+        coord.data = {self.cez_const.DATA_SIGNALS: signals_data}
+        await coord._async_update_hdo_history(signals_data)
+
+        summarize_calls = 0
+        orig_summarize = self.cez_coord.summarize_pnd_points
+
+        def _spy_summarize(points):
+            nonlocal summarize_calls
+            summarize_calls += 1
+            return orig_summarize(points)
+
+        self.cez_coord.summarize_pnd_points = _spy_summarize
+        self.addCleanup(setattr, self.cez_coord, "summarize_pnd_points", orig_summarize)
+
+        logger = self.cez_coord._LOGGER
+        orig_level = logger.level
+        logger.setLevel(logging.INFO)
+        self.addCleanup(logger.setLevel, orig_level)
+
+        hass.executor_jobs = 0
+        await coord._async_update_pnd_statistics(signals_data)
+        self.assertEqual(summarize_calls, 0)
+        self.assertEqual(hass.executor_jobs, 1)
+        self.assertEqual(len(recorder.write_calls), 6)
+
+        # Se zapnutým DEBUG se summarize_pnd_points zavolá (uvnitř executoru)
+        logger.setLevel(logging.DEBUG)
+        hass.executor_jobs = 0
+        await coord._async_update_pnd_statistics(
+            signals_data,
+            force_fetch_start=datetime(2026, 4, 14, 0, 0, tzinfo=PRAGUE).astimezone(timezone.utc),
+        )
+        self.assertEqual(summarize_calls, 1)
+        self.assertGreaterEqual(hass.executor_jobs, 2)
+        logger.setLevel(logging.INFO)
+
+        # 2. Tariff backfill: existuje starší celková spotřeba (day 1), VT/NT ještě neexistují,
+        # MEPAS vrátí jen day 2 -> starší day 1 se rozpadne v executoru na 60min a 1 DB dotazem.
+        rec_tb = _FakeRecorder()
+        hass_tb = _FakeHass(rec_tb, currency="CZK")
+        ean_tb = "859182400100000082"
+        cons_tb_id = f"{self.cez_const.DOMAIN}:{ean_tb}_consumption"
+        day1_start_utc = datetime(2026, 4, 13, 0, 0, tzinfo=PRAGUE).astimezone(timezone.utc)
+        for h in range(24):
+            ts = day1_start_utc + timedelta(hours=h)
+            rec_tb.add_external_statistics(
+                {"statistic_id": cons_tb_id},
+                [{"start": ts, "state": 2.0, "sum": float((h + 1) * 2.0)}],
+            )
+        client_tb = _FakeApiClient(day2, signals=signals_data)
+        coord_tb = self.cez_coord.CezDistribuceCoordinator(
+            hass_tb,
+            client_tb,
+            ean=ean_tb,
+            uid="u-tb",
+            partner="p-tb",
+            anlage="a-tb",
+            hdo_signal="a3b7dp01",
+            price_vt=5.0,
+            price_nt=2.0,
+        )
+        coord_tb.data = {self.cez_const.DATA_SIGNALS: signals_data}
+        coord_tb.pnd_first_timestamp = day1_start_utc
+        coord_tb._last_gap_scan = fixed_now.astimezone(timezone.utc)
+        await coord_tb._async_update_hdo_history(signals_data)
+        rec_tb.period_queries = 0
+        hass_tb.executor_jobs = 0
+
+        await coord_tb._async_update_pnd_statistics(signals_data)
+        self.assertGreaterEqual(hass_tb.executor_jobs, 2)
+        # Jediný batched prefetch (zahrnuje i starší day 1 pro 60min rozpad)
+        self.assertEqual(rec_tb.period_queries, 1)
+        vt_tb_id = coord_tb.statistic_id_for(self.cez_const.STATISTIC_CONSUMPTION_VT)
+        nt_tb_id = coord_tb.statistic_id_for(self.cez_const.STATISTIC_CONSUMPTION_NT)
+        cost_tot_tb_id = coord_tb.statistic_id_for(self.cez_const.STATISTIC_COST_TOTAL)
+        self.assertEqual(len(rec_tb.stats[vt_tb_id]), 48)
+        self.assertEqual(len(rec_tb.stats[nt_tb_id]), 48)
+        self.assertEqual(len(rec_tb.stats[cost_tot_tb_id]), 48)
+        last_hour = max(rec_tb.stats[vt_tb_id])
+        self.assertAlmostEqual(rec_tb.stats[vt_tb_id][last_hour]["sum"], 72.0, places=3)
+        self.assertAlmostEqual(rec_tb.stats[nt_tb_id][last_hour]["sum"], 24.0, places=3)
+        self.assertAlmostEqual(rec_tb.stats[cost_tot_tb_id][last_hour]["sum"], 408.0, places=2)
+
+        # 3. Cost backfill (VT/NT existují pro day 1+2, náklady ještě ne, fetch jen day 2)
+        rec_cb = _FakeRecorder()
+        hass_cb = _FakeHass(rec_cb, currency="CZK")
+        ean_cb = "859182400100000083"
+        for src_id, dst_suffix in (
+            (cons_tb_id, self.cez_const.STATISTIC_CONSUMPTION),
+            (vt_tb_id, self.cez_const.STATISTIC_CONSUMPTION_VT),
+            (nt_tb_id, self.cez_const.STATISTIC_CONSUMPTION_NT),
+        ):
+            dst_id = f"{self.cez_const.DOMAIN}:{ean_cb}_{dst_suffix}"
+            rec_cb.add_external_statistics(
+                {"statistic_id": dst_id},
+                list(rec_tb.stats[src_id].values()),
+            )
+        coord_cb = self.cez_coord.CezDistribuceCoordinator(
+            hass_cb,
+            _FakeApiClient(day2, signals=signals_data),
+            ean=ean_cb,
+            uid="u-cb",
+            partner="p-cb",
+            anlage="a-cb",
+            hdo_signal="a3b7dp01",
+            price_vt=5.0,
+            price_nt=2.0,
+        )
+        coord_cb.data = {self.cez_const.DATA_SIGNALS: signals_data}
+        coord_cb.pnd_first_timestamp = day1_start_utc
+        await coord_cb._async_update_hdo_history(signals_data)
+        hass_cb.executor_jobs = 0
+        await coord_cb._async_update_pnd_statistics(
+            signals_data,
+            force_fetch_start=datetime(2026, 4, 14, 0, 0, tzinfo=PRAGUE).astimezone(timezone.utc),
+        )
+        self.assertGreaterEqual(hass_cb.executor_jobs, 2)
+        cost_tot_cb_id = coord_cb.statistic_id_for(self.cez_const.STATISTIC_COST_TOTAL)
+        self.assertEqual(len(rec_cb.stats[cost_tot_cb_id]), 48)
+        self.assertAlmostEqual(
+            rec_cb.stats[cost_tot_cb_id][max(rec_cb.stats[cost_tot_cb_id])]["sum"],
+            408.0,
+            places=2,
+        )
+
+        # 4. Díra v DB těsně před novým oknem (day 1 existuje, day 2 chybí, importuje se day 3)
+        # -> _async_resolve_missing_baselines dočte baseline z day 1 a naváže kumulativní sum!
+        rec_gap = _FakeRecorder()
+        hass_gap = _FakeHass(rec_gap, currency="CZK")
+        ean_gap = "859182400100000084"
+        cons_gap_id = f"{self.cez_const.DOMAIN}:{ean_gap}_consumption"
+        for h in range(24):
+            ts = day1_start_utc + timedelta(hours=h)
+            rec_gap.add_external_statistics(
+                {"statistic_id": cons_gap_id},
+                [{"start": ts, "state": 2.0, "sum": float((h + 1) * 2.0)}],
+            )
+        day3 = _make_day_15min_values("2026-04-15", kw_value=2.0)
+        coord_gap = self.cez_coord.CezDistribuceCoordinator(
+            hass_gap,
+            _FakeApiClient(day3, signals=signals_data),
+            ean=ean_gap,
+            uid="u-gap",
+            partner="p-gap",
+            anlage="a-gap",
+            enable_hdo=False,
+            enable_costs=False,
+        )
+        coord_gap.data = {}
+        coord_gap.pnd_first_timestamp = day1_start_utc
+        hass_gap.executor_jobs = 0
+        await coord_gap._async_update_pnd_statistics(
+            None,
+            force_fetch_start=datetime(2026, 4, 15, 0, 0, tzinfo=PRAGUE).astimezone(timezone.utc),
+        )
+        # Stage 1 + Stage 2 + baseline rebuild = 3 executor jobs
+        self.assertGreaterEqual(hass_gap.executor_jobs, 3)
+        last_gap_ts = max(rec_gap.stats[cons_gap_id])
+        self.assertAlmostEqual(rec_gap.stats[cons_gap_id][last_gap_ts]["sum"], 96.0, places=3)
+
+        # 5. recalculate_statistics(recalculate_costs_only=True) (spotřeba i FVE) běží přes executor
+        coord._price_vt = 6.0
+        coord._price_nt = 3.0
+        hass.executor_jobs = 0
+        res_cons = await coord.async_recalculate_statistics(
+            days=30, recalculate_costs_only=True
+        )
+        self.assertEqual(res_cons["status"], "completed")
+        self.assertGreaterEqual(hass.executor_jobs, 1)
+        self.assertAlmostEqual(res_cons["cost_total"], 72.0 * 6.0 + 24.0 * 3.0, places=2)
+
+        rec_p = _FakeRecorder()
+        hass_p = _FakeHass(rec_p, currency="CZK")
+        ean_p = "859182400100000085"
+        coord_p = self.cez_coord.CezDistribuceCoordinator(
+            hass_p,
+            _FakeApiClient([]),
+            ean=ean_p,
+            uid="u-p",
+            om_type="V",
+            price_production=2.5,
+            enable_costs=True,
+        )
+        coord_p.data = {}
+        prod_id = coord_p.statistic_id_for(self.cez_const.STATISTIC_PRODUCTION)
+        rec_p.add_external_statistics(
+            {"statistic_id": prod_id},
+            [{"start": day1_start_utc, "state": 4.0, "sum": 4.0}],
+        )
+        hass_p.executor_jobs = 0
+        res_prod = await coord_p.async_recalculate_statistics(
+            days=30, recalculate_costs_only=True
+        )
+        self.assertEqual(res_prod["status"], "completed")
+        self.assertGreaterEqual(hass_p.executor_jobs, 1)
+        self.assertAlmostEqual(res_prod["production_compensation"], 10.0, places=2)
+
+        # 6. PND portál fallback parsuje tabulku přes hass.async_add_executor_job
+        rec_portal = _FakeRecorder()
+        hass_portal = _FakeHass(rec_portal, currency="CZK")
+
+        class _PortalOnlyClient(_FakeApiClient):
+            async def get_pnd_portal_profile(self, *_args, **_kwargs):
+                return {
+                    "hasData": True,
+                    "columns": [
+                        {"id": "1000", "name": "Čas"},
+                        {"id": "2001", "name": "+A [kW]"},
+                    ],
+                    "values": [
+                        {"1000": {"v": "14.04.2026 00:15"}, "2001": {"v": "2,000", "s": 32}},
+                        {"1000": {"v": "14.04.2026 00:30"}, "2001": {"v": "2,000", "s": 32}},
+                        {"1000": {"v": "14.04.2026 00:45"}, "2001": {"v": "2,000", "s": 32}},
+                        {"1000": {"v": "14.04.2026 01:00"}, "2001": {"v": "2,000", "s": 32}},
+                    ],
+                }
+
+        coord_portal = self.cez_coord.CezDistribuceCoordinator(
+            hass_portal,
+            _PortalOnlyClient([]),
+            ean="859182400100000086",
+            uid="u-portal",
+            partner="p-portal",
+            anlage="a-portal",
+            pnd_device_set_id=10,
+            pnd_electrometer_id="ELM-1",
+        )
+        hass_portal.executor_jobs = 0
+        portal_entries, portal_unit = await coord_portal._async_fetch_pnd_portal_chunked(
+            datetime(2026, 4, 14, 0, 0, tzinfo=PRAGUE).astimezone(timezone.utc),
+            datetime(2026, 4, 14, 2, 0, tzinfo=PRAGUE).astimezone(timezone.utc),
+        )
+        self.assertEqual(portal_unit, "kW")
+        self.assertEqual(len(portal_entries), 4)
+        self.assertEqual(hass_portal.executor_jobs, 1)
 
 
 if __name__ == "__main__":

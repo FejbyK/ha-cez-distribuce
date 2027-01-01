@@ -41,7 +41,10 @@ def parse_pnd_portal_number(value: Any) -> float | None:
 def parse_pnd_portal_naive(value: str) -> datetime:
     """Naparsuje PND čas 'dd.mm.yyyy HH:MM' (včetně '24:00') jako naivní datetime."""
     day_part, time_part = str(value).strip().split(" ")
-    day = datetime.strptime(day_part, "%d.%m.%Y")
+    day_parts = day_part.split(".")
+    if len(day_parts) != 3 or len(day_parts[2]) != 4:
+        raise ValueError(f"Neplatné datum PND intervalu: {value!r}")
+    day = datetime(int(day_parts[2]), int(day_parts[1]), int(day_parts[0]))
     hour_str, minute_str = time_part.split(":", 1)
     hour, minute = int(hour_str), int(minute_str)
     if not (0 <= hour <= 24 and 0 <= minute < 60):
@@ -49,6 +52,15 @@ def parse_pnd_portal_naive(value: str) -> datetime:
     if hour == 24 and minute != 0:
         raise ValueError(f"Neplatný čas PND intervalu: {value!r}")
     return day + timedelta(hours=hour, minutes=minute)
+
+
+def _localize_naive_to_utc(naive: datetime, local_tz: Any, fold: int = 0) -> datetime:
+    """Převede naivní lokální datetime na UTC pro daný fold (0=letní, 1=zimní)."""
+    if hasattr(local_tz, "localize"):
+        local = local_tz.localize(naive, is_dst=(fold == 0))
+    else:
+        local = naive.replace(tzinfo=local_tz, fold=fold)
+    return local.astimezone(timezone.utc)
 
 
 def parse_pnd_portal_timestamp(
@@ -61,12 +73,7 @@ def parse_pnd_portal_timestamp(
     fold=0 je první výskyt (letní čas), fold=1 druhý výskyt (zimní čas) při
     podzimním přechodu DST.
     """
-    naive = parse_pnd_portal_naive(value)
-    if hasattr(local_tz, "localize"):
-        local = local_tz.localize(naive, is_dst=(fold == 0))
-    else:
-        local = naive.replace(tzinfo=local_tz, fold=fold)
-    return local.astimezone(timezone.utc)
+    return _localize_naive_to_utc(parse_pnd_portal_naive(value), local_tz, fold=fold)
 
 
 def parse_pnd_portal_timestamp_after(
@@ -79,10 +86,15 @@ def parse_pnd_portal_timestamp_after(
     Kandidáty fold=0/1 porovná s předchozím UTC časem v tabulce PND, takže
     opakovaná podzimní hodina (02:00..02:45) dostane odlišná rostoucí UTC razítka.
     """
+    try:
+        naive = parse_pnd_portal_naive(value)
+    except (KeyError, ValueError, TypeError) as err:
+        raise ValueError(f"Nelze naparsovat PND čas: {value!r}") from err
+
     candidates: list[datetime] = []
     for fold in (0, 1):
         try:
-            candidates.append(parse_pnd_portal_timestamp(value, local_tz, fold=fold))
+            candidates.append(_localize_naive_to_utc(naive, local_tz, fold=fold))
         except (KeyError, ValueError, TypeError):
             continue
     if not candidates:
@@ -340,6 +352,89 @@ def resolve_pnd_portal_identifiers(
     return device_set_id, electrometer_id.strip()
 
 
+def _parse_pnd_utc_timestamp(raw: Any) -> datetime | None:
+    """Rychle naparsuje UTC časovou značku z pnd/data (ISO 8601 končící 'Z')."""
+    if not isinstance(raw, str) or not raw.endswith("Z"):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        try:
+            return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+                tzinfo=timezone.utc
+            )
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        return None
+    return dt if dt.tzinfo is timezone.utc else dt.astimezone(timezone.utc)
+
+
+def _infer_interval_from_timestamps(
+    timestamps: list[datetime], fallback: int
+) -> int:
+    """Odvodí modus rozestupu (v minutách) z již naparsovaných časových značek."""
+    if len(timestamps) < 2:
+        return fallback
+
+    ordered = sorted(timestamps)
+    counts: Counter[int] = Counter()
+    it = iter(ordered)
+    prev = next(it)
+    for curr in it:
+        delta = round((curr - prev).total_seconds() / 60)
+        if delta > 0:
+            counts[delta] += 1
+        prev = curr
+    if not counts:
+        return fallback
+    return counts.most_common(1)[0][0]
+
+
+def _parse_pnd_raw_entries(
+    raw_points: list[dict[str, Any]],
+) -> tuple[list[datetime], list[tuple[datetime, float]]]:
+    """Jedním průchodem naparsuje časové značky i platné konečné hodnoty."""
+    timestamps: list[datetime] = []
+    parsed_entries: list[tuple[datetime, float]] = []
+    for entry in raw_points:
+        if not isinstance(entry, dict):
+            continue
+        end_time = _parse_pnd_utc_timestamp(entry.get("time"))
+        if end_time is None:
+            continue
+        timestamps.append(end_time)
+        try:
+            raw_value = float(entry["value"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if math.isfinite(raw_value):
+            parsed_entries.append((end_time, raw_value))
+    return timestamps, parsed_entries
+
+
+def _build_pnd_points(
+    parsed_entries: list[tuple[datetime, float]],
+    unit: str | None,
+    interval_minutes: int,
+    fetch_start: datetime,
+) -> list[tuple[datetime, float]]:
+    """Převede naparsované (end_time, raw_value) na deduplikované (start_time, kWh)."""
+    needs_conversion = (unit or "").strip().lower() == "kw"
+    interval_hours = interval_minutes / 60
+    interval_delta = timedelta(minutes=interval_minutes)
+
+    by_start: dict[datetime, float] = {}
+    for end_time, raw_value in parsed_entries:
+        start_time = end_time - interval_delta
+        if start_time < fetch_start:
+            continue
+        kwh = raw_value * interval_hours if needs_conversion else raw_value
+        by_start[start_time] = max(kwh, 0.0)
+
+    return sorted(by_start.items(), key=lambda p: p[0])
+
+
 def infer_interval_minutes(
     raw_points: list[dict[str, Any]], fallback: int
 ) -> int:
@@ -355,24 +450,12 @@ def infer_interval_minutes(
     """
     timestamps: list[datetime] = []
     for entry in raw_points:
-        try:
-            timestamps.append(
-                datetime.strptime(entry["time"], "%Y-%m-%dT%H:%M:%S.%fZ")
-            )
-        except (KeyError, ValueError, TypeError):
+        if not isinstance(entry, dict):
             continue
-    if len(timestamps) < 2:
-        return fallback
-
-    timestamps.sort()
-    deltas = [
-        round((b - a).total_seconds() / 60)
-        for a, b in zip(timestamps, timestamps[1:])
-    ]
-    deltas = [d for d in deltas if d > 0]
-    if not deltas:
-        return fallback
-    return Counter(deltas).most_common(1)[0][0]
+        ts = _parse_pnd_utc_timestamp(entry.get("time"))
+        if ts is not None:
+            timestamps.append(ts)
+    return _infer_interval_from_timestamps(timestamps, fallback)
 
 
 def parse_pnd_entries(
@@ -392,27 +475,8 @@ def parse_pnd_entries(
     na více oken by se jinak mohly započítat dvakrát) a ořezává záporné
     hodnoty na 0, aby kumulativní statistiky zůstaly monotónní.
     """
-    needs_conversion = (unit or "").strip().lower() == "kw"
-    interval_hours = interval_minutes / 60
-
-    by_start: dict[datetime, float] = {}
-    for entry in raw_points:
-        try:
-            end_time = datetime.strptime(entry["time"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(
-                tzinfo=timezone.utc
-            )
-            raw_value = float(entry["value"])
-            if not math.isfinite(raw_value):
-                continue
-            kwh = raw_value * interval_hours if needs_conversion else raw_value
-        except (KeyError, ValueError, TypeError):
-            continue
-        start_time = end_time - timedelta(minutes=interval_minutes)
-        if start_time < fetch_start:
-            continue
-        by_start[start_time] = max(kwh, 0.0)
-
-    return sorted(by_start.items(), key=lambda p: p[0])
+    _, parsed_entries = _parse_pnd_raw_entries(raw_points)
+    return _build_pnd_points(parsed_entries, unit, interval_minutes, fetch_start)
 
 
 def trim_trailing_zero_run(
@@ -493,8 +557,9 @@ def summarize_pnd_points(raw_points: list[dict[str, Any]]) -> dict[str, Any]:
     a jaká další pole body nesou (např. příznak předběžných dat).
     Pomáhá rozlišit "API dnešek ještě nemá" od chyby importu (issue #37).
     """
-    times: list[str] = []
-    nonzero_times: list[str] = []
+    first_time: str | None = None
+    last_time: str | None = None
+    last_nonzero_time: str | None = None
     extra_fields: Counter[str] = Counter()
     status_values: Counter[str] = Counter()
     for entry in raw_points:
@@ -502,10 +567,14 @@ def summarize_pnd_points(raw_points: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         t = entry.get("time")
         if isinstance(t, str):
-            times.append(t)
+            if first_time is None or t < first_time:
+                first_time = t
+            if last_time is None or t > last_time:
+                last_time = t
             try:
                 if float(entry.get("value")) != 0:
-                    nonzero_times.append(t)
+                    if last_nonzero_time is None or t > last_nonzero_time:
+                        last_nonzero_time = t
             except (TypeError, ValueError):
                 pass
         for key in entry:
@@ -516,12 +585,42 @@ def summarize_pnd_points(raw_points: list[dict[str, Any]]) -> dict[str, Any]:
                 status_values[f"{key}={entry[key]}"] += 1
     return {
         "points": len(raw_points),
-        "first_time": min(times) if times else None,
-        "last_time": max(times) if times else None,
-        "last_nonzero_time": max(nonzero_times) if nonzero_times else None,
+        "first_time": first_time,
+        "last_time": last_time,
+        "last_nonzero_time": last_nonzero_time,
         "extra_fields": dict(extra_fields),
         "status_values": dict(status_values.most_common(10)),
     }
+
+
+def infer_and_process_pnd_points(
+    raw_points: list[dict[str, Any]],
+    unit: str | None,
+    fallback_interval_minutes: int,
+    fetch_start: datetime,
+    now: datetime,
+    *,
+    trim_trailing_zeros: bool = True,
+) -> tuple[int, list[tuple[datetime, float]], dict[datetime, float], int]:
+    """Jedním průchodem odvodí krok dat a zpracuje syrové body z pnd/data.
+
+    Každá časová značka se parsuje právě jednou (místo dvojího parsování přes
+    `infer_interval_minutes` a `process_pnd_points`).
+    Vrací (interval_minutes, body_úplných_hodin, hodinove_soucty, pocet_orezanych_nul).
+    """
+    timestamps, parsed_entries = _parse_pnd_raw_entries(raw_points)
+    interval_minutes = _infer_interval_from_timestamps(
+        timestamps, fallback_interval_minutes
+    )
+    points = _build_pnd_points(parsed_entries, unit, interval_minutes, fetch_start)
+    if trim_trailing_zeros:
+        points, trimmed = trim_trailing_zero_run(points)
+    else:
+        trimmed = 0
+    complete_points, hourly_buckets = filter_complete_points(
+        points, interval_minutes, now
+    )
+    return interval_minutes, complete_points, hourly_buckets, trimmed
 
 
 def process_pnd_points(

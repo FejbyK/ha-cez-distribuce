@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import logging
 import re
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
@@ -113,9 +115,8 @@ from .pnd_processing import (
     build_statistic_rows,
     fetch_pnd_chunked,
     find_statistic_gaps,
-    infer_interval_minutes,
+    infer_and_process_pnd_points,
     portal_profile_to_mepas_entries,
-    process_pnd_points,
     reading_baseline,
     reading_registers,
     rows_differ_from_existing,
@@ -266,6 +267,799 @@ def _default_local_tz() -> Any:
     if hasattr(dt_util, "get_default_time_zone"):
         return dt_util.get_default_time_zone()
     return getattr(dt_util, "DEFAULT_TIME_ZONE", dt_util.now().tzinfo)
+
+
+@dataclass(frozen=True)
+class _PreparedStatWrite:
+    """Výsledek čistého sestavení řádků jedné externí statistiky mimo event loop."""
+
+    stat_id: str
+    stat_name: str
+    unit_of_measurement: str | None
+    unit_class: str | None
+    rows: list[dict[str, Any]] | None
+    final_sum: float | None
+    row_count: int
+    needs_baseline_at: datetime | None = None
+    hourly_deltas: dict[datetime, float] | None = None
+    existing_in_window: list[tuple[datetime, float | None, float | None]] | None = None
+    subsequent_rows: list[tuple[datetime, float | None, float | None]] | None = None
+
+
+@dataclass
+class _PndWritePlan:
+    """Hotový plán zápisů do Recorderu sestavený synchronně v executoru."""
+
+    primary_write: _PreparedStatWrite | None
+    primary_batch: dict[str, dict[datetime, float]]
+    tariff_writes: list[_PreparedStatWrite] = field(default_factory=list)
+    tariff_batch: dict[str, dict[datetime, float]] = field(default_factory=dict)
+    cost_writes: list[_PreparedStatWrite] = field(default_factory=list)
+    cost_batch: dict[str, dict[datetime, float]] = field(default_factory=dict)
+
+
+@dataclass
+class _PndParsedBatch:
+    """Výsledek synchronního parsování syrových PND dat v executoru."""
+
+    interval_minutes: int
+    debug_summary_json: str | None
+    debug_summary_error: str | None
+    trimmed: int
+    hourly_buckets: dict[datetime, float]
+    oldest_hour_start: datetime | None
+    newest_hour_start: datetime | None
+    hourly_vt: dict[datetime, float] | None
+    hourly_nt: dict[datetime, float] | None
+    ready_plan: _PndWritePlan | None = None
+
+
+def _parse_raw_stat_rows(
+    raw_rows: list[dict[str, Any]] | None,
+) -> list[tuple[datetime, float | None, float | None]]:
+    """Převede syrové řádky z `statistics_during_period` na seřazené trojice."""
+    parsed: list[tuple[datetime, float | None, float | None]] = []
+    for row in raw_rows or []:
+        start = _stat_row_start(row)
+        if start is None:
+            continue
+        state = row.get("state")
+        total = row.get("sum")
+        parsed.append(
+            (
+                start,
+                float(state) if state is not None else None,
+                float(total) if total is not None else None,
+            )
+        )
+    parsed.sort(key=lambda item: item[0])
+    return parsed
+
+
+def _build_prepared_stat_write(
+    stat_id: str,
+    stat_name: str,
+    hourly_deltas: dict[datetime, float],
+    existing_in_window: list[tuple[datetime, float | None, float | None]],
+    baseline_sum: float,
+    subsequent_rows: list[tuple[datetime, float | None, float | None]],
+    *,
+    unit_of_measurement: str | None,
+    unit_class: str | None,
+    force_write: bool = False,
+    precision: int = 4,
+) -> _PreparedStatWrite | None:
+    """Sestaví finální řádky pro `async_add_external_statistics` a vyhodnotí změny."""
+    statistics, final_sum = build_statistic_rows(
+        hourly_deltas,
+        existing_in_window,
+        baseline_sum,
+        subsequent_rows,
+        precision=precision,
+    )
+    if not statistics:
+        return None
+    should_write = force_write or rows_differ_from_existing(
+        statistics, existing_in_window, precision=precision
+    )
+    return _PreparedStatWrite(
+        stat_id=stat_id,
+        stat_name=stat_name,
+        unit_of_measurement=unit_of_measurement,
+        unit_class=unit_class,
+        rows=statistics if should_write else None,
+        final_sum=final_sum,
+        row_count=len(statistics),
+    )
+
+
+def _prepare_single_stat_write(
+    stat_id: str,
+    stat_name: str,
+    hourly_deltas: dict[datetime, float],
+    *,
+    unit_of_measurement: str | None,
+    unit_class: str | None,
+    known_empty: bool,
+    prefetched_rows: list[tuple[datetime, float | None, float | None]] | None,
+    force_write: bool = False,
+    precision: int = 4,
+) -> _PreparedStatWrite | None:
+    """Rozdělí přednačtené DB řádky a sestaví řádky statistiky (nebo vyžádá baseline)."""
+    if not hourly_deltas:
+        return None
+
+    min_hour = min(hourly_deltas)
+    max_hour = max(hourly_deltas)
+
+    if known_empty:
+        baseline_sum: float | None = 0.0
+        existing_in_window: list[tuple[datetime, float | None, float | None]] = []
+        subsequent_rows: list[tuple[datetime, float | None, float | None]] = []
+    else:
+        prior_sum: float | None = None
+        existing_in_window = []
+        subsequent_rows = []
+        for row in prefetched_rows or ():
+            ts = row[0]
+            if ts < min_hour:
+                if row[2] is not None:
+                    prior_sum = row[2]
+            elif ts <= max_hour:
+                existing_in_window.append(row)
+            else:
+                subsequent_rows.append(row)
+        baseline_sum = prior_sum
+
+    if baseline_sum is None:
+        return _PreparedStatWrite(
+            stat_id=stat_id,
+            stat_name=stat_name,
+            unit_of_measurement=unit_of_measurement,
+            unit_class=unit_class,
+            rows=None,
+            final_sum=None,
+            row_count=0,
+            needs_baseline_at=min_hour,
+            hourly_deltas=hourly_deltas,
+            existing_in_window=existing_in_window,
+            subsequent_rows=subsequent_rows,
+        )
+
+    return _build_prepared_stat_write(
+        stat_id,
+        stat_name,
+        hourly_deltas,
+        existing_in_window,
+        baseline_sum,
+        subsequent_rows,
+        unit_of_measurement=unit_of_measurement,
+        unit_class=unit_class,
+        force_write=force_write,
+        precision=precision,
+    )
+
+
+def _rebuild_prepared_writes_with_baselines(
+    items_with_baselines: list[tuple[_PreparedStatWrite, float]],
+    *,
+    force_write: bool = False,
+    precision: int = 4,
+) -> dict[str, _PreparedStatWrite | None]:
+    """Dokončí v executoru sestavení řádků statistik, kterým bylo potřeba dočíst baseline."""
+    rebuilt: dict[str, _PreparedStatWrite | None] = {}
+    for item, baseline_sum in items_with_baselines:
+        rebuilt[item.stat_id] = _build_prepared_stat_write(
+            item.stat_id,
+            item.stat_name,
+            item.hourly_deltas or {},
+            item.existing_in_window or [],
+            baseline_sum,
+            item.subsequent_rows or [],
+            unit_of_measurement=item.unit_of_measurement,
+            unit_class=item.unit_class,
+            force_write=force_write,
+            precision=precision,
+        )
+    return rebuilt
+
+
+def _build_pnd_write_plan(
+    *,
+    ean: str,
+    is_production: bool,
+    can_split_tariffs: bool,
+    fallback_all_vt: bool,
+    can_write_costs: bool,
+    currency: str,
+    price_vt: float,
+    price_nt: float,
+    price_production: float,
+    price_schedule: list[dict[str, Any]],
+    lookup: ScheduleLookup,
+    to_local: Any,
+    statistic_id: str,
+    prod_cost_stat_id: str,
+    vt_stat_id: str,
+    nt_stat_id: str,
+    cost_vt_stat_id: str,
+    cost_nt_stat_id: str,
+    cost_total_stat_id: str,
+    has_existing_data: bool,
+    has_prod_cost_stats: bool,
+    has_vt_stats: bool,
+    has_nt_stats: bool,
+    has_cost_vt_stats: bool,
+    has_cost_nt_stats: bool,
+    has_cost_total_stats: bool,
+    has_all_cost_stats: bool,
+    pnd_first_timestamp: datetime | None,
+    hourly_buckets: dict[datetime, float],
+    oldest_hour_start: datetime,
+    hourly_vt: dict[datetime, float] | None,
+    hourly_nt: dict[datetime, float] | None,
+    raw_prefetched: dict[str, list[dict[str, Any]]] | None,
+    force_write: bool = False,
+) -> _PndWritePlan:
+    """Čistá synchronní příprava všech řádků statistik (tarify, náklady, merge s DB)."""
+    prefetched_map: dict[str, list[tuple[datetime, float | None, float | None]]] = {}
+    if raw_prefetched:
+        for stat_id, raw_rows in raw_prefetched.items():
+            prefetched_map[stat_id] = _parse_raw_stat_rows(raw_rows)
+
+    stat_name = (
+        f"ČEZ dodávka do sítě {ean}"
+        if is_production
+        else f"ČEZ spotřeba {ean}"
+    )
+    primary_write = _prepare_single_stat_write(
+        statistic_id,
+        stat_name,
+        hourly_buckets,
+        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        unit_class="energy",
+        known_empty=not has_existing_data,
+        prefetched_rows=prefetched_map.get(statistic_id),
+        force_write=force_write,
+    )
+    primary_key = STATISTIC_PRODUCTION if is_production else STATISTIC_CONSUMPTION
+    primary_batch = {
+        primary_key: {
+            ts: round(max(float(val), 0.0), 4) for ts, val in hourly_buckets.items()
+        }
+    }
+
+    if is_production:
+        if not can_write_costs:
+            return _PndWritePlan(
+                primary_write=primary_write,
+                primary_batch=primary_batch,
+            )
+
+        comp_source = dict(hourly_buckets)
+        if (
+            not has_prod_cost_stats
+            and has_existing_data
+            and pnd_first_timestamp is not None
+            and pnd_first_timestamp < oldest_hour_start
+        ):
+            for ts, state, _ in prefetched_map.get(statistic_id, ()):
+                if (
+                    pnd_first_timestamp <= ts < oldest_hour_start
+                    and state is not None
+                ):
+                    comp_source.setdefault(ts, max(state, 0.0))
+
+        prod_costs = calculate_hourly_production_compensation(
+            comp_source,
+            price_production,
+            price_schedule=price_schedule,
+            to_local=to_local,
+        )
+        prod_cost_write = _prepare_single_stat_write(
+            prod_cost_stat_id,
+            f"ČEZ kompenzace za dodávku {ean}",
+            prod_costs,
+            unit_of_measurement=currency,
+            unit_class=None,
+            known_empty=not has_prod_cost_stats,
+            prefetched_rows=prefetched_map.get(prod_cost_stat_id),
+            force_write=force_write,
+        )
+        return _PndWritePlan(
+            primary_write=primary_write,
+            primary_batch=primary_batch,
+            cost_writes=[prod_cost_write] if prod_cost_write is not None else [],
+            cost_batch={STATISTIC_PRODUCTION_COST: dict(prod_costs)},
+        )
+
+    if not can_split_tariffs or hourly_vt is None or hourly_nt is None:
+        return _PndWritePlan(
+            primary_write=primary_write,
+            primary_batch=primary_batch,
+        )
+
+    merged_vt = dict(hourly_vt)
+    merged_nt = dict(hourly_nt)
+
+    # Pokud při prvním vytvoření VT/NT statistik existují v celkové spotřebě
+    # ještě starší hodiny než nejstarší stažený 15min bod, doplníme je hodinovým
+    # rozpadem podle HDO, aby se časová osa všech statistik přesně kryla.
+    if (
+        (not has_vt_stats or not has_nt_stats)
+        and has_existing_data
+        and pnd_first_timestamp is not None
+        and pnd_first_timestamp < oldest_hour_start
+    ):
+        older_points = [
+            (ts, max(state, 0.0))
+            for ts, state, _ in prefetched_map.get(statistic_id, ())
+            if pnd_first_timestamp <= ts < oldest_hour_start and state is not None
+        ]
+        if older_points:
+            older_split = split_interval_consumption(
+                older_points,
+                60,
+                lookup,
+                to_local,
+                fallback_all_vt=fallback_all_vt,
+            )
+            if older_split is not None:
+                for ts, val in older_split.hourly_vt.items():
+                    merged_vt.setdefault(ts, val)
+                for ts, val in older_split.hourly_nt.items():
+                    merged_nt.setdefault(ts, val)
+
+    vt_write = _prepare_single_stat_write(
+        vt_stat_id,
+        f"ČEZ spotřeba VT {ean}",
+        merged_vt,
+        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        unit_class="energy",
+        known_empty=not has_vt_stats,
+        prefetched_rows=prefetched_map.get(vt_stat_id),
+        force_write=force_write,
+    )
+    nt_write = _prepare_single_stat_write(
+        nt_stat_id,
+        f"ČEZ spotřeba NT {ean}",
+        merged_nt,
+        unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        unit_class="energy",
+        known_empty=not has_nt_stats,
+        prefetched_rows=prefetched_map.get(nt_stat_id),
+        force_write=force_write,
+    )
+    tariff_writes = [w for w in (vt_write, nt_write) if w is not None]
+    tariff_batch = {
+        STATISTIC_CONSUMPTION_VT: dict(merged_vt),
+        STATISTIC_CONSUMPTION_NT: dict(merged_nt),
+    }
+
+    if not can_write_costs:
+        return _PndWritePlan(
+            primary_write=primary_write,
+            primary_batch=primary_batch,
+            tariff_writes=tariff_writes,
+            tariff_batch=tariff_batch,
+        )
+
+    cost_source_vt = dict(merged_vt)
+    cost_source_nt = dict(merged_nt)
+    min_tariff_hour = min(cost_source_vt) if cost_source_vt else oldest_hour_start
+    if (
+        not has_all_cost_stats
+        and has_vt_stats
+        and has_nt_stats
+        and pnd_first_timestamp is not None
+        and pnd_first_timestamp < min_tariff_hour
+    ):
+        for ts, state, _ in prefetched_map.get(vt_stat_id, ()):
+            if pnd_first_timestamp <= ts < min_tariff_hour and state is not None:
+                cost_source_vt.setdefault(ts, max(state, 0.0))
+        for ts, state, _ in prefetched_map.get(nt_stat_id, ()):
+            if pnd_first_timestamp <= ts < min_tariff_hour and state is not None:
+                cost_source_nt.setdefault(ts, max(state, 0.0))
+
+    costs_vt, costs_nt, costs_total = calculate_hourly_costs(
+        cost_source_vt,
+        cost_source_nt,
+        price_vt,
+        price_nt,
+        price_schedule=price_schedule,
+        to_local=to_local,
+    )
+    cost_vt_write = _prepare_single_stat_write(
+        cost_vt_stat_id,
+        f"ČEZ náklady VT {ean}",
+        costs_vt,
+        unit_of_measurement=currency,
+        unit_class=None,
+        known_empty=not has_cost_vt_stats,
+        prefetched_rows=prefetched_map.get(cost_vt_stat_id),
+        force_write=force_write,
+    )
+    cost_nt_write = _prepare_single_stat_write(
+        cost_nt_stat_id,
+        f"ČEZ náklady NT {ean}",
+        costs_nt,
+        unit_of_measurement=currency,
+        unit_class=None,
+        known_empty=not has_cost_nt_stats,
+        prefetched_rows=prefetched_map.get(cost_nt_stat_id),
+        force_write=force_write,
+    )
+    cost_total_write = _prepare_single_stat_write(
+        cost_total_stat_id,
+        f"ČEZ celkové náklady {ean}",
+        costs_total,
+        unit_of_measurement=currency,
+        unit_class=None,
+        known_empty=not has_cost_total_stats,
+        prefetched_rows=prefetched_map.get(cost_total_stat_id),
+        force_write=force_write,
+    )
+    cost_writes = [
+        w for w in (cost_vt_write, cost_nt_write, cost_total_write) if w is not None
+    ]
+    cost_batch = {
+        STATISTIC_COST_VT: dict(costs_vt),
+        STATISTIC_COST_NT: dict(costs_nt),
+        STATISTIC_COST_TOTAL: dict(costs_total),
+    }
+
+    return _PndWritePlan(
+        primary_write=primary_write,
+        primary_batch=primary_batch,
+        tariff_writes=tariff_writes,
+        tariff_batch=tariff_batch,
+        cost_writes=cost_writes,
+        cost_batch=cost_batch,
+    )
+
+
+def _process_pnd_raw_batch(
+    *,
+    raw_points: list[dict[str, Any]],
+    unit: str | None,
+    expected_interval: int,
+    fetch_start: datetime,
+    fetch_end: datetime,
+    trim_trailing_zeros: bool,
+    include_debug_summary: bool,
+    ean: str,
+    is_production: bool,
+    can_split_tariffs: bool,
+    fallback_all_vt: bool,
+    can_write_costs: bool,
+    currency: str,
+    price_vt: float,
+    price_nt: float,
+    price_production: float,
+    price_schedule: list[dict[str, Any]],
+    lookup: ScheduleLookup,
+    to_local: Any,
+    statistic_id: str,
+    prod_cost_stat_id: str,
+    vt_stat_id: str,
+    nt_stat_id: str,
+    cost_vt_stat_id: str,
+    cost_nt_stat_id: str,
+    cost_total_stat_id: str,
+    all_target_stats_empty: bool,
+    force_write: bool = False,
+) -> _PndParsedBatch:
+    """Synchronní zpracování syrových PND bodů mimo event loop.
+
+    Provádí jednoprůchodové parsování časů a odvození kroku, volitelně DEBUG
+    souhrn, agregaci úplných hodin, rozpad VT/NT a při úvodním backfillu
+    (kdy v DB ještě neexistují žádné cílové statistiky) rovnou i výpočet
+    nákladů a sestavení všech řádků statistik v jediném skoku do executoru.
+    """
+    debug_summary_json: str | None = None
+    debug_summary_error: str | None = None
+    if include_debug_summary:
+        try:
+            debug_summary_json = json.dumps(
+                summarize_pnd_points(raw_points), ensure_ascii=False
+            )
+        except Exception as err:  # noqa: BLE001 - diagnostika nesmí shodit import
+            debug_summary_error = str(err)
+
+    interval_minutes, complete_points, hourly_buckets, trimmed = (
+        infer_and_process_pnd_points(
+            raw_points,
+            unit,
+            expected_interval,
+            fetch_start,
+            fetch_end,
+            trim_trailing_zeros=trim_trailing_zeros,
+        )
+    )
+    if not hourly_buckets:
+        return _PndParsedBatch(
+            interval_minutes=interval_minutes,
+            debug_summary_json=debug_summary_json,
+            debug_summary_error=debug_summary_error,
+            trimmed=trimmed,
+            hourly_buckets={},
+            oldest_hour_start=None,
+            newest_hour_start=None,
+            hourly_vt=None,
+            hourly_nt=None,
+            ready_plan=None,
+        )
+
+    oldest_hour_start = min(hourly_buckets)
+    newest_hour_start = max(hourly_buckets)
+    hourly_vt: dict[datetime, float] | None = None
+    hourly_nt: dict[datetime, float] | None = None
+    if not is_production and can_split_tariffs:
+        split = split_interval_consumption(
+            complete_points,
+            interval_minutes,
+            lookup,
+            to_local,
+            fallback_all_vt=fallback_all_vt,
+        )
+        if split is not None:
+            hourly_vt = dict(split.hourly_vt)
+            hourly_nt = dict(split.hourly_nt)
+
+    ready_plan: _PndWritePlan | None = None
+    if all_target_stats_empty:
+        ready_plan = _build_pnd_write_plan(
+            ean=ean,
+            is_production=is_production,
+            can_split_tariffs=can_split_tariffs,
+            fallback_all_vt=fallback_all_vt,
+            can_write_costs=can_write_costs,
+            currency=currency,
+            price_vt=price_vt,
+            price_nt=price_nt,
+            price_production=price_production,
+            price_schedule=price_schedule,
+            lookup=lookup,
+            to_local=to_local,
+            statistic_id=statistic_id,
+            prod_cost_stat_id=prod_cost_stat_id,
+            vt_stat_id=vt_stat_id,
+            nt_stat_id=nt_stat_id,
+            cost_vt_stat_id=cost_vt_stat_id,
+            cost_nt_stat_id=cost_nt_stat_id,
+            cost_total_stat_id=cost_total_stat_id,
+            has_existing_data=False,
+            has_prod_cost_stats=False,
+            has_vt_stats=False,
+            has_nt_stats=False,
+            has_cost_vt_stats=False,
+            has_cost_nt_stats=False,
+            has_cost_total_stats=False,
+            has_all_cost_stats=False,
+            pnd_first_timestamp=None,
+            hourly_buckets=hourly_buckets,
+            oldest_hour_start=oldest_hour_start,
+            hourly_vt=hourly_vt,
+            hourly_nt=hourly_nt,
+            raw_prefetched=None,
+            force_write=force_write,
+        )
+
+    return _PndParsedBatch(
+        interval_minutes=interval_minutes,
+        debug_summary_json=debug_summary_json,
+        debug_summary_error=debug_summary_error,
+        trimmed=trimmed,
+        hourly_buckets=hourly_buckets,
+        oldest_hour_start=oldest_hour_start,
+        newest_hour_start=newest_hour_start,
+        hourly_vt=hourly_vt,
+        hourly_nt=hourly_nt,
+        ready_plan=ready_plan,
+    )
+
+
+def _recalculate_production_costs_sync(
+    *,
+    ean: str,
+    prod_stat_id: str,
+    prod_cost_id: str,
+    raw_prefetched: dict[str, list[dict[str, Any]]] | None,
+    start_utc: datetime,
+    end_utc: datetime | None,
+    price_production: float,
+    price_schedule: list[dict[str, Any]],
+    currency: str,
+    to_local: Any,
+    dry_run: bool,
+) -> tuple[dict[str, Any], dict[datetime, float], _PreparedStatWrite | None] | None:
+    """Synchronní přepočet kompenzace za dodávku (FVE) mimo event loop."""
+    prod_rows = _parse_raw_stat_rows((raw_prefetched or {}).get(prod_stat_id))
+    hourly_prod = {
+        ts: max(state, 0.0)
+        for ts, state, _ in prod_rows
+        if ts >= start_utc and (end_utc is None or ts < end_utc) and state is not None
+    }
+    if not hourly_prod:
+        return None
+    prod_costs = calculate_hourly_production_compensation(
+        hourly_prod,
+        price_production,
+        price_schedule=price_schedule,
+        to_local=to_local,
+    )
+    summary_fields = {
+        "hours": len(prod_costs),
+        "production_kwh": round(sum(hourly_prod.values()), 3),
+        "production_compensation": round(sum(prod_costs.values()), 2),
+    }
+    if dry_run:
+        return summary_fields, prod_costs, None
+    cost_rows = _parse_raw_stat_rows((raw_prefetched or {}).get(prod_cost_id))
+    prepared = _prepare_single_stat_write(
+        prod_cost_id,
+        f"ČEZ kompenzace za dodávku {ean}",
+        prod_costs,
+        unit_of_measurement=currency,
+        unit_class=None,
+        known_empty=False,
+        prefetched_rows=cost_rows,
+    )
+    return summary_fields, prod_costs, prepared
+
+
+def _recalculate_consumption_costs_sync(
+    *,
+    ean: str,
+    vt_stat_id: str,
+    nt_stat_id: str,
+    cost_vt_id: str,
+    cost_nt_id: str,
+    cost_total_id: str,
+    raw_prefetched: dict[str, list[dict[str, Any]]] | None,
+    start_utc: datetime,
+    end_utc: datetime | None,
+    price_vt: float,
+    price_nt: float,
+    price_schedule: list[dict[str, Any]],
+    currency: str,
+    to_local: Any,
+    dry_run: bool,
+) -> tuple[
+    dict[str, Any],
+    dict[str, dict[datetime, float]],
+    list[_PreparedStatWrite],
+] | None:
+    """Synchronní přepočet nákladů spotřeby (VT/NT/celkem) mimo event loop."""
+    vt_rows = _parse_raw_stat_rows((raw_prefetched or {}).get(vt_stat_id))
+    nt_rows = _parse_raw_stat_rows((raw_prefetched or {}).get(nt_stat_id))
+    hourly_vt = {
+        ts: max(state, 0.0)
+        for ts, state, _ in vt_rows
+        if ts >= start_utc and (end_utc is None or ts < end_utc) and state is not None
+    }
+    hourly_nt = {
+        ts: max(state, 0.0)
+        for ts, state, _ in nt_rows
+        if ts >= start_utc and (end_utc is None or ts < end_utc) and state is not None
+    }
+    if not hourly_vt and not hourly_nt:
+        return None
+    costs_vt, costs_nt, costs_total = calculate_hourly_costs(
+        hourly_vt,
+        hourly_nt,
+        price_vt,
+        price_nt,
+        price_schedule=price_schedule,
+        to_local=to_local,
+    )
+    summary_fields = {
+        "hours": len(costs_total),
+        "vt_kwh": round(sum(hourly_vt.values()), 3),
+        "nt_kwh": round(sum(hourly_nt.values()), 3),
+        "cost_vt": round(sum(costs_vt.values()), 2),
+        "cost_nt": round(sum(costs_nt.values()), 2),
+        "cost_total": round(sum(costs_total.values()), 2),
+    }
+    batch = {
+        STATISTIC_COST_VT: dict(costs_vt),
+        STATISTIC_COST_NT: dict(costs_nt),
+        STATISTIC_COST_TOTAL: dict(costs_total),
+    }
+    if dry_run:
+        return summary_fields, batch, []
+    prepared_writes = [
+        w
+        for w in (
+            _prepare_single_stat_write(
+                cost_vt_id,
+                f"ČEZ náklady VT {ean}",
+                costs_vt,
+                unit_of_measurement=currency,
+                unit_class=None,
+                known_empty=False,
+                prefetched_rows=_parse_raw_stat_rows(
+                    (raw_prefetched or {}).get(cost_vt_id)
+                ),
+            ),
+            _prepare_single_stat_write(
+                cost_nt_id,
+                f"ČEZ náklady NT {ean}",
+                costs_nt,
+                unit_of_measurement=currency,
+                unit_class=None,
+                known_empty=False,
+                prefetched_rows=_parse_raw_stat_rows(
+                    (raw_prefetched or {}).get(cost_nt_id)
+                ),
+            ),
+            _prepare_single_stat_write(
+                cost_total_id,
+                f"ČEZ celkové náklady {ean}",
+                costs_total,
+                unit_of_measurement=currency,
+                unit_class=None,
+                known_empty=False,
+                prefetched_rows=_parse_raw_stat_rows(
+                    (raw_prefetched or {}).get(cost_total_id)
+                ),
+            ),
+        )
+        if w is not None
+    ]
+    return summary_fields, batch, prepared_writes
+
+
+def _summarize_pnd_batch_sync(
+    batch_snapshot: dict[str, dict[datetime, float]],
+    start_utc: datetime,
+    end_utc: datetime | None,
+    *,
+    is_production: bool,
+) -> dict[str, Any]:
+    """Spočítá souhrn nově zapsané dávky PND pro návratovou hodnotu služby."""
+
+    def _filtered_sum(key: str) -> tuple[int, float]:
+        count = 0
+        total = 0.0
+        for ts, val in batch_snapshot.get(key, {}).items():
+            if ts >= start_utc and (end_utc is None or ts < end_utc):
+                count += 1
+                total += val
+        return count, total
+
+    if is_production:
+        hours, prod_kwh = _filtered_sum(STATISTIC_PRODUCTION)
+        result: dict[str, Any] = {
+            "hours": hours,
+            "production_kwh": round(prod_kwh, 3),
+        }
+        if STATISTIC_PRODUCTION_COST in batch_snapshot:
+            _, comp = _filtered_sum(STATISTIC_PRODUCTION_COST)
+            result["production_compensation"] = round(comp, 2)
+        return result
+
+    hours, total_kwh = _filtered_sum(STATISTIC_CONSUMPTION)
+    result = {
+        "hours": hours,
+        "total_kwh": round(total_kwh, 3),
+    }
+    if STATISTIC_CONSUMPTION_VT in batch_snapshot:
+        _, vt_kwh = _filtered_sum(STATISTIC_CONSUMPTION_VT)
+        result["vt_kwh"] = round(vt_kwh, 3)
+    if STATISTIC_CONSUMPTION_NT in batch_snapshot:
+        _, nt_kwh = _filtered_sum(STATISTIC_CONSUMPTION_NT)
+        result["nt_kwh"] = round(nt_kwh, 3)
+    if STATISTIC_COST_VT in batch_snapshot:
+        _, cost_vt = _filtered_sum(STATISTIC_COST_VT)
+        result["cost_vt"] = round(cost_vt, 2)
+    if STATISTIC_COST_NT in batch_snapshot:
+        _, cost_nt = _filtered_sum(STATISTIC_COST_NT)
+        result["cost_nt"] = round(cost_nt, 2)
+    if STATISTIC_COST_TOTAL in batch_snapshot:
+        _, cost_total = _filtered_sum(STATISTIC_COST_TOTAL)
+        result["cost_total"] = round(cost_total, 2)
+    return result
 
 
 async def async_remove_storage_for_ean(
@@ -1355,45 +2149,6 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return await recorder.async_add_executor_job(_fetch_all)
 
-    async def _async_prefetch_stat_rows(
-        self,
-        recorder: Any,
-        statistic_ids: set[str],
-        start_time: datetime,
-    ) -> dict[str, list[tuple[datetime, float | None, float | None]]]:
-        """Načte řádky `(start_utc, state, sum)` pro více statistik jedním DB dotazem."""
-        if not statistic_ids:
-            return {}
-        rows_by_id = await recorder.async_add_executor_job(
-            statistics_during_period,
-            self.hass,
-            start_time,
-            None,
-            statistic_ids,
-            "hour",
-            None,
-            {"state", "sum"},
-        )
-        prefetched: dict[str, list[tuple[datetime, float | None, float | None]]] = {}
-        for stat_id in statistic_ids:
-            parsed: list[tuple[datetime, float | None, float | None]] = []
-            for row in (rows_by_id or {}).get(stat_id) or []:
-                start = _stat_row_start(row)
-                if start is None:
-                    continue
-                state = row.get("state")
-                total = row.get("sum")
-                parsed.append(
-                    (
-                        start,
-                        float(state) if state is not None else None,
-                        float(total) if total is not None else None,
-                    )
-                )
-            parsed.sort(key=lambda item: item[0])
-            prefetched[stat_id] = parsed
-        return prefetched
-
     async def _async_get_baseline_sum(
         self, recorder: Any, statistic_id: str, before_time: datetime
     ) -> float:
@@ -1472,122 +2227,77 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             None,
             {"state", "sum"},
         )
-        parsed: list[tuple[datetime, float | None, float | None]] = []
-        for row in (rows_by_id or {}).get(statistic_id) or []:
-            start = _stat_row_start(row)
-            if start is None:
-                continue
-            state = row.get("state")
-            total = row.get("sum")
-            parsed.append(
-                (
-                    start,
-                    float(state) if state is not None else None,
-                    float(total) if total is not None else None,
-                )
-            )
-        parsed.sort(key=lambda item: item[0])
-        return parsed
+        return await self.hass.async_add_executor_job(
+            _parse_raw_stat_rows, (rows_by_id or {}).get(statistic_id)
+        )
 
-    async def _async_write_external_statistic(
+    async def _async_resolve_missing_baselines(
         self,
         recorder: Any,
-        statistic_id: str,
-        stat_name: str,
-        hourly_deltas: dict[datetime, float],
+        writes: list[_PreparedStatWrite],
         *,
-        unit_of_measurement: str | None,
-        unit_class: str | None,
-        precision: int = 4,
         force_write: bool = False,
-        prefetched: tuple[
-            datetime,
-            dict[str, list[tuple[datetime, float | None, float | None]]],
+        precision: int = 4,
+    ) -> dict[str, _PreparedStatWrite | None]:
+        """Dočte chybějící baseline_sum (při díře těsně před oknem) a dokončí řádky v executoru."""
+        resolved: dict[str, _PreparedStatWrite | None] = {
+            item.stat_id: item for item in writes
+        }
+        needing_baseline = [
+            item for item in writes if item.needs_baseline_at is not None
         ]
-        | None = None,
-        known_empty: bool = False,
-    ) -> float | None:
-        """Zapíše hodinové přírůstky do externí statistiky se zachováním
-        monotonie, sloučením s existujícími body a posunem následných sum."""
-        if not hourly_deltas:
-            return None
+        if not needing_baseline:
+            return resolved
 
-        min_hour = min(hourly_deltas)
-        max_hour = max(hourly_deltas)
-
-        prior_hour = min_hour - timedelta(hours=1)
-        if known_empty:
-            baseline_sum = 0.0
-            existing_in_window: list[tuple[datetime, float | None, float | None]] = []
-            subsequent_rows: list[tuple[datetime, float | None, float | None]] = []
-        elif (
-            prefetched is not None
-            and prefetched[0] <= prior_hour
-            and statistic_id in prefetched[1]
-        ):
-            all_rows = prefetched[1][statistic_id]
-            prior_rows = [r for r in all_rows if prior_hour <= r[0] < min_hour]
-            existing_in_window = [r for r in all_rows if min_hour <= r[0] <= max_hour]
-            subsequent_rows = [r for r in all_rows if r[0] > max_hour]
-            if prior_rows and prior_rows[-1][2] is not None:
-                baseline_sum = prior_rows[-1][2]
-            else:
-                baseline_sum = await self._async_get_baseline_sum(
-                    recorder, statistic_id, min_hour
-                )
-        else:
+        items_with_baselines: list[tuple[_PreparedStatWrite, float]] = []
+        for item in needing_baseline:
+            assert item.needs_baseline_at is not None
             baseline_sum = await self._async_get_baseline_sum(
-                recorder, statistic_id, min_hour
+                recorder, item.stat_id, item.needs_baseline_at
             )
-            existing_in_window = await self._async_read_stat_rows(
-                recorder,
-                statistic_id,
-                min_hour,
-                max_hour + timedelta(seconds=1),
-            )
-            subsequent_rows = await self._async_read_stat_rows(
-                recorder,
-                statistic_id,
-                max_hour + timedelta(seconds=1),
-                None,
-            )
+            items_with_baselines.append((item, baseline_sum))
 
-        statistics, final_sum = build_statistic_rows(
-            hourly_deltas,
-            existing_in_window,
-            baseline_sum,
-            subsequent_rows,
-            precision=precision,
+        rebuilt = await self.hass.async_add_executor_job(
+            functools.partial(
+                _rebuild_prepared_writes_with_baselines,
+                items_with_baselines,
+                force_write=force_write,
+                precision=precision,
+            )
         )
-        if not statistics:
-            return None
+        resolved.update(rebuilt)
+        return resolved
 
-        if not force_write and not rows_differ_from_existing(
-            statistics, existing_in_window, precision=precision
-        ):
+    def _write_prepared_stat(
+        self, prepared: _PreparedStatWrite | None
+    ) -> float | None:
+        """Zapíše připravené řádky jedné statistiky do Recorderu na event loopu."""
+        if prepared is None:
+            return None
+        if prepared.rows is None:
             _LOGGER.debug(
                 "Statistika %s pro %s je beze změny (%d bodů), přeskakuji zápis do Recorderu.",
-                _mask_stat_id(statistic_id, self._ean),
+                _mask_stat_id(prepared.stat_id, self._ean),
                 mask_ean(self._ean),
-                len(statistics),
+                prepared.row_count,
             )
-            return final_sum
+            return prepared.final_sum
 
         metadata = self._build_metadata(
-            statistic_id,
-            stat_name,
-            unit_of_measurement=unit_of_measurement,
-            unit_class=unit_class,
+            prepared.stat_id,
+            prepared.stat_name,
+            unit_of_measurement=prepared.unit_of_measurement,
+            unit_class=prepared.unit_class,
         )
         _LOGGER.debug(
             "Importuji %d bodů statistiky %s pro %s (konečná suma=%.4f)",
-            len(statistics),
-            _mask_stat_id(statistic_id, self._ean),
+            len(prepared.rows),
+            _mask_stat_id(prepared.stat_id, self._ean),
             mask_ean(self._ean),
-            final_sum,
+            prepared.final_sum or 0.0,
         )
-        async_add_external_statistics(self.hass, metadata, statistics)
-        return final_sum
+        async_add_external_statistics(self.hass, metadata, prepared.rows)
+        return prepared.final_sum
 
     async def _async_fetch_pnd_portal_chunked(
         self,
@@ -1641,8 +2351,13 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             production=True,
                             assembly_id=primary_assembly,
                         )
-                        entries = portal_profile_to_mepas_entries(
-                            response, local_tz, production=True
+                        entries = await self.hass.async_add_executor_job(
+                            functools.partial(
+                                portal_profile_to_mepas_entries,
+                                response,
+                                local_tz,
+                                production=True,
+                            )
                         )
                     except CezApiError as err:
                         primary_failed = True
@@ -1666,8 +2381,13 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 production=True,
                                 assembly_id=PND_PORTAL_ASSEMBLY_PRODUCTION_ALT,
                             )
-                            alt_entries = portal_profile_to_mepas_entries(
-                                alt_resp, local_tz, production=True
+                            alt_entries = await self.hass.async_add_executor_job(
+                                functools.partial(
+                                    portal_profile_to_mepas_entries,
+                                    alt_resp,
+                                    local_tz,
+                                    production=True,
+                                )
                             )
                         except CezApiError as err:
                             alt_entries = []
@@ -1698,8 +2418,13 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         assembly_id=PND_PORTAL_ASSEMBLY_CONSUMPTION,
                     )
                     all_entries.extend(
-                        portal_profile_to_mepas_entries(
-                            response, local_tz, production=False
+                        await self.hass.async_add_executor_job(
+                            functools.partial(
+                                portal_profile_to_mepas_entries,
+                                response,
+                                local_tz,
+                                production=False,
+                            )
                         )
                     )
             except (asyncio.CancelledError, CezInvalidCredentialsError):
@@ -1740,7 +2465,11 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # Zjistíme, zda máme k dispozici plán HDO (nebo jde o jednotarifní OM
         # bez HDO) a zda už v databázi existují tarifní a nákladové statistiky.
-        lookup = ScheduleLookup(self._hdo_history or {}) if self._enable_hdo else ScheduleLookup({})
+        lookup = (
+            ScheduleLookup(dict(self._hdo_history or {}))
+            if self._enable_hdo
+            else ScheduleLookup({})
+        )
         is_single_tariff = (
             not self._is_production
             and (
@@ -2077,7 +2806,9 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return False
 
         # Bezpečnostní pojistka (issue #24): krok dat odvozujeme přímo
-        # z časových značek odpovědi, ne jen z assemblyCode.
+        # z časových značek odpovědi, ne jen z assemblyCode. Veškeré těžké
+        # zpracování (parsování, rozpad VT/NT, výpočet nákladů, sestavení řádků)
+        # běží synchronně v executoru, aby nikdy neblokovalo event loop HA.
         expected_interval = (
             15
             if used_assembly_code == "pnd_portal"
@@ -2085,63 +2816,10 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 used_assembly_code, self._assembly_interval_minutes
             )
         )
-        interval_minutes = infer_interval_minutes(raw_points, fallback=expected_interval)
-        if interval_minutes != expected_interval:
-            _LOGGER.warning(
-                "pnd/data pro %s (assemblyCode=%s): krok dat podle časových "
-                "značek je %d min, ne předpokládaných %d min - používám "
-                "odvozenou hodnotu (issue #24).",
-                mask_ean(self._ean),
-                used_assembly_code,
-                interval_minutes,
-                expected_interval,
-            )
+        debug_enabled = _LOGGER.isEnabledFor(logging.DEBUG)
+        currency = self._currency()
+        price_schedule_snapshot = list(self._price_schedule)
 
-        try:
-            _LOGGER.debug(
-                "pnd/data souhrn pro %s (assemblyCode=%s, okno %s .. %s): %s",
-                mask_ean(self._ean),
-                used_assembly_code,
-                fetch_start.isoformat(),
-                fetch_end.isoformat(),
-                json.dumps(summarize_pnd_points(raw_points), ensure_ascii=False),
-            )
-        except Exception as err:  # noqa: BLE001 - diagnostika nesmí shodit import
-            _LOGGER.debug("Souhrn pnd/data se nepodařil (%s).", err)
-
-        complete_points, hourly_buckets, trimmed = process_pnd_points(
-            raw_points,
-            unit,
-            interval_minutes,
-            fetch_start,
-            fetch_end,
-            trim_trailing_zeros=(
-                force_fetch_end is None or fetch_end >= now - timedelta(hours=6)
-            ),
-        )
-        if trimmed:
-            _LOGGER.debug(
-                "Ořezán souvislý 'ocas' %d nulových (zatím neúplných) "
-                "záznamů z konce pro %s.",
-                trimmed,
-                mask_ean(self._ean),
-            )
-        if not hourly_buckets:
-            self._last_pnd_sync_ok = True
-            return False
-
-        newest_hour_start = max(hourly_buckets)
-        oldest_hour_start = min(hourly_buckets)
-
-        stat_name = (
-            f"ČEZ dodávka do sítě {self._ean}"
-            if self._is_production
-            else f"ČEZ spotřeba {self._ean}"
-        )
-
-        # Jediný hromadný DB dotaz pro všechny existující statistiky v okně
-        # namísto 3 sekvenčních dotazů na každou z 6 statistik (= 18 dotazů).
-        prefetch_start = oldest_hour_start - timedelta(hours=1)
         existing_stat_ids: set[str] = set()
         if has_existing_data:
             existing_stat_ids.add(statistic_id)
@@ -2159,9 +2837,184 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 existing_stat_ids.add(cost_nt_stat_id)
             if has_cost_total_stats:
                 existing_stat_ids.add(cost_total_stat_id)
-        prefetched = (
-            prefetch_start,
-            await self._async_prefetch_stat_rows(recorder, existing_stat_ids, prefetch_start),
+
+        all_target_stats_empty = not existing_stat_ids
+        parsed = await self.hass.async_add_executor_job(
+            functools.partial(
+                _process_pnd_raw_batch,
+                raw_points=raw_points,
+                unit=unit,
+                expected_interval=expected_interval,
+                fetch_start=fetch_start,
+                fetch_end=fetch_end,
+                trim_trailing_zeros=(
+                    force_fetch_end is None or fetch_end >= now - timedelta(hours=6)
+                ),
+                include_debug_summary=debug_enabled,
+                ean=self._ean,
+                is_production=self._is_production,
+                can_split_tariffs=can_split_tariffs,
+                fallback_all_vt=fallback_all_vt,
+                can_write_costs=self.can_write_costs,
+                currency=currency,
+                price_vt=self._price_vt,
+                price_nt=self._price_nt,
+                price_production=self._price_production,
+                price_schedule=price_schedule_snapshot,
+                lookup=lookup,
+                to_local=dt_util.as_local,
+                statistic_id=statistic_id,
+                prod_cost_stat_id=prod_cost_stat_id,
+                vt_stat_id=vt_stat_id,
+                nt_stat_id=nt_stat_id,
+                cost_vt_stat_id=cost_vt_stat_id,
+                cost_nt_stat_id=cost_nt_stat_id,
+                cost_total_stat_id=cost_total_stat_id,
+                all_target_stats_empty=all_target_stats_empty,
+                force_write=force_write,
+            )
+        )
+
+        if parsed.interval_minutes != expected_interval:
+            _LOGGER.warning(
+                "pnd/data pro %s (assemblyCode=%s): krok dat podle časových "
+                "značek je %d min, ne předpokládaných %d min - používám "
+                "odvozenou hodnotu (issue #24).",
+                mask_ean(self._ean),
+                used_assembly_code,
+                parsed.interval_minutes,
+                expected_interval,
+            )
+
+        if debug_enabled:
+            if parsed.debug_summary_json is not None:
+                _LOGGER.debug(
+                    "pnd/data souhrn pro %s (assemblyCode=%s, okno %s .. %s): %s",
+                    mask_ean(self._ean),
+                    used_assembly_code,
+                    fetch_start.isoformat(),
+                    fetch_end.isoformat(),
+                    parsed.debug_summary_json,
+                )
+            elif parsed.debug_summary_error is not None:
+                _LOGGER.debug(
+                    "Souhrn pnd/data se nepodařil (%s).", parsed.debug_summary_error
+                )
+
+        if parsed.trimmed:
+            _LOGGER.debug(
+                "Ořezán souvislý 'ocas' %d nulových (zatím neúplných) "
+                "záznamů z konce pro %s.",
+                parsed.trimmed,
+                mask_ean(self._ean),
+            )
+        if not parsed.hourly_buckets:
+            self._last_pnd_sync_ok = True
+            return False
+
+        assert parsed.oldest_hour_start is not None
+        assert parsed.newest_hour_start is not None
+        oldest_hour_start = parsed.oldest_hour_start
+        newest_hour_start = parsed.newest_hour_start
+
+        if parsed.ready_plan is not None:
+            plan = parsed.ready_plan
+        else:
+            needs_prior_prod = (
+                self._is_production
+                and self.can_write_costs
+                and not has_prod_cost_stats
+                and has_existing_data
+                and self.pnd_first_timestamp is not None
+                and self.pnd_first_timestamp < oldest_hour_start
+            )
+            needs_older_total = (
+                (not self._is_production)
+                and can_split_tariffs
+                and (not has_vt_stats or not has_nt_stats)
+                and has_existing_data
+                and self.pnd_first_timestamp is not None
+                and self.pnd_first_timestamp < oldest_hour_start
+            )
+            needs_prior_vt_nt = (
+                (not self._is_production)
+                and can_split_tariffs
+                and self.can_write_costs
+                and not has_all_cost_stats
+                and has_vt_stats
+                and has_nt_stats
+                and self.pnd_first_timestamp is not None
+                and self.pnd_first_timestamp < oldest_hour_start
+            )
+            if (
+                (needs_prior_prod or needs_older_total or needs_prior_vt_nt)
+                and self.pnd_first_timestamp is not None
+            ):
+                prefetch_start = min(
+                    oldest_hour_start, self.pnd_first_timestamp
+                ) - timedelta(hours=1)
+            else:
+                prefetch_start = oldest_hour_start - timedelta(hours=1)
+
+            # Jediný hromadný DB dotaz pro všechny existující statistiky v okně
+            # namísto 3 sekvenčních dotazů na každou z 6 statistik (= 18 dotazů).
+            raw_prefetched = await recorder.async_add_executor_job(
+                statistics_during_period,
+                self.hass,
+                prefetch_start,
+                None,
+                existing_stat_ids,
+                "hour",
+                None,
+                {"state", "sum"},
+            )
+            plan = await self.hass.async_add_executor_job(
+                functools.partial(
+                    _build_pnd_write_plan,
+                    ean=self._ean,
+                    is_production=self._is_production,
+                    can_split_tariffs=can_split_tariffs,
+                    fallback_all_vt=fallback_all_vt,
+                    can_write_costs=self.can_write_costs,
+                    currency=currency,
+                    price_vt=self._price_vt,
+                    price_nt=self._price_nt,
+                    price_production=self._price_production,
+                    price_schedule=price_schedule_snapshot,
+                    lookup=lookup,
+                    to_local=dt_util.as_local,
+                    statistic_id=statistic_id,
+                    prod_cost_stat_id=prod_cost_stat_id,
+                    vt_stat_id=vt_stat_id,
+                    nt_stat_id=nt_stat_id,
+                    cost_vt_stat_id=cost_vt_stat_id,
+                    cost_nt_stat_id=cost_nt_stat_id,
+                    cost_total_stat_id=cost_total_stat_id,
+                    has_existing_data=has_existing_data,
+                    has_prod_cost_stats=has_prod_cost_stats,
+                    has_vt_stats=has_vt_stats,
+                    has_nt_stats=has_nt_stats,
+                    has_cost_vt_stats=has_cost_vt_stats,
+                    has_cost_nt_stats=has_cost_nt_stats,
+                    has_cost_total_stats=has_cost_total_stats,
+                    has_all_cost_stats=has_all_cost_stats,
+                    pnd_first_timestamp=self.pnd_first_timestamp,
+                    hourly_buckets=parsed.hourly_buckets,
+                    oldest_hour_start=oldest_hour_start,
+                    hourly_vt=parsed.hourly_vt,
+                    hourly_nt=parsed.hourly_nt,
+                    raw_prefetched=raw_prefetched,
+                    force_write=force_write,
+                )
+            )
+
+        all_prepared = [
+            item
+            for item in (plan.primary_write, *plan.tariff_writes, *plan.cost_writes)
+            if item is not None
+        ]
+        resolved_by_id = await self._async_resolve_missing_baselines(
+            recorder, all_prepared, force_write=force_write
         )
 
         # 'last_pnd_timestamp' (diagnostická entita) se aktualizuje AŽ PO
@@ -2169,17 +3022,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # selhalo (výjimka), diagnostická entita nemá lhát, že máme data,
         # která ve skutečnosti neproběhla. Skutečný zdroj pravdy pro
         # fetch_start příštího běhu je vždy get_last_statistics().
-        final_total = await self._async_write_external_statistic(
-            recorder,
-            statistic_id,
-            stat_name,
-            hourly_buckets,
-            unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-            unit_class="energy",
-            force_write=force_write,
-            prefetched=prefetched,
-            known_empty=not has_existing_data,
-        )
+        final_total = self._write_prepared_stat(resolved_by_id.get(statistic_id))
         new_last_ts = newest_hour_start + timedelta(hours=1)
         if self.last_pnd_timestamp is None or new_last_ts > self.last_pnd_timestamp:
             self.last_pnd_timestamp = new_last_ts
@@ -2189,56 +3032,15 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.pnd_first_timestamp = oldest_hour_start
             self._schedule_save_pnd_state()
 
-        if self._is_production:
-            self._latest_pnd_batch[STATISTIC_PRODUCTION] = {
-                ts: round(max(float(val), 0.0), 4) for ts, val in hourly_buckets.items()
-            }
-            self._last_pnd_sync_ok = True
-            if not self.can_write_costs:
-                return True
-
-            comp_source = dict(hourly_buckets)
-            if (
-                not has_prod_cost_stats
-                and has_existing_data
-                and self.pnd_first_timestamp is not None
-                and self.pnd_first_timestamp < oldest_hour_start
-            ):
-                prior_prod = await self._async_read_stat_rows(
-                    recorder,
-                    statistic_id,
-                    self.pnd_first_timestamp,
-                    oldest_hour_start - timedelta(seconds=1),
-                )
-                for ts, state, _ in prior_prod:
-                    if state is not None:
-                        comp_source.setdefault(ts, max(state, 0.0))
-
-            prod_costs = calculate_hourly_production_compensation(
-                comp_source,
-                self._price_production,
-                price_schedule=self._price_schedule,
-                to_local=dt_util.as_local,
-            )
-            currency = self._currency()
-            await self._async_write_external_statistic(
-                recorder,
-                prod_cost_stat_id,
-                f"ČEZ kompenzace za dodávku {self._ean}",
-                prod_costs,
-                unit_of_measurement=currency,
-                unit_class=None,
-                force_write=force_write,
-                prefetched=prefetched,
-                known_empty=not has_prod_cost_stats,
-            )
-            self._latest_pnd_batch[STATISTIC_PRODUCTION_COST] = dict(prod_costs)
-            return True
-
-        self._latest_pnd_batch[STATISTIC_CONSUMPTION] = {
-            ts: round(max(float(val), 0.0), 4) for ts, val in hourly_buckets.items()
-        }
+        self._latest_pnd_batch.update(plan.primary_batch)
         self._last_pnd_sync_ok = True
+
+        if self._is_production:
+            if plan.cost_writes:
+                for item in plan.cost_writes:
+                    self._write_prepared_stat(resolved_by_id.get(item.stat_id))
+                self._latest_pnd_batch.update(plan.cost_batch)
+            return True
 
         if not can_split_tariffs:
             _LOGGER.debug(
@@ -2248,156 +3050,17 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return True
 
-        split = split_interval_consumption(
-            complete_points,
-            interval_minutes,
-            lookup,
-            dt_util.as_local,
-            fallback_all_vt=fallback_all_vt,
-        )
-        if split is None:
+        if not plan.tariff_writes:
             return True
 
-        hourly_vt = dict(split.hourly_vt)
-        hourly_nt = dict(split.hourly_nt)
+        for item in plan.tariff_writes:
+            self._write_prepared_stat(resolved_by_id.get(item.stat_id))
+        self._latest_pnd_batch.update(plan.tariff_batch)
 
-        # Pokud při prvním vytvoření VT/NT statistik existují v celkové
-        # spotřebě ještě starší hodiny než nejstarší stažený 15min bod,
-        # doplníme je hodinovým rozpadem podle HDO, aby se časová osa
-        # všech statistik přesně kryla.
-        if (
-            (not has_vt_stats or not has_nt_stats)
-            and self.pnd_first_timestamp is not None
-            and self.pnd_first_timestamp < oldest_hour_start
-        ):
-            older_total_rows = await self._async_read_stat_rows(
-                recorder,
-                statistic_id,
-                self.pnd_first_timestamp,
-                oldest_hour_start - timedelta(seconds=1),
-            )
-            older_points = [
-                (ts, max(state, 0.0))
-                for ts, state, _ in older_total_rows
-                if state is not None
-            ]
-            if older_points:
-                older_split = split_interval_consumption(
-                    older_points,
-                    60,
-                    lookup,
-                    dt_util.as_local,
-                    fallback_all_vt=fallback_all_vt,
-                )
-                if older_split is not None:
-                    for ts, val in older_split.hourly_vt.items():
-                        hourly_vt.setdefault(ts, val)
-                    for ts, val in older_split.hourly_nt.items():
-                        hourly_nt.setdefault(ts, val)
-
-        await self._async_write_external_statistic(
-            recorder,
-            vt_stat_id,
-            f"ČEZ spotřeba VT {self._ean}",
-            hourly_vt,
-            unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-            unit_class="energy",
-            force_write=force_write,
-            prefetched=prefetched,
-            known_empty=not has_vt_stats,
-        )
-        await self._async_write_external_statistic(
-            recorder,
-            nt_stat_id,
-            f"ČEZ spotřeba NT {self._ean}",
-            hourly_nt,
-            unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-            unit_class="energy",
-            force_write=force_write,
-            prefetched=prefetched,
-            known_empty=not has_nt_stats,
-        )
-        self._latest_pnd_batch[STATISTIC_CONSUMPTION_VT] = dict(hourly_vt)
-        self._latest_pnd_batch[STATISTIC_CONSUMPTION_NT] = dict(hourly_nt)
-
-        if not self.can_write_costs:
-            return True
-
-        # Nákladové statistiky VT / NT / celkem podle cen z konfigurace / cenového kalendáře.
-        cost_source_vt = dict(hourly_vt)
-        cost_source_nt = dict(hourly_nt)
-        min_tariff_hour = min(cost_source_vt) if cost_source_vt else oldest_hour_start
-        if (
-            not has_all_cost_stats
-            and has_vt_stats
-            and has_nt_stats
-            and self.pnd_first_timestamp is not None
-            and self.pnd_first_timestamp < min_tariff_hour
-        ):
-            prior_vt = await self._async_read_stat_rows(
-                recorder,
-                vt_stat_id,
-                self.pnd_first_timestamp,
-                min_tariff_hour - timedelta(seconds=1),
-            )
-            prior_nt = await self._async_read_stat_rows(
-                recorder,
-                nt_stat_id,
-                self.pnd_first_timestamp,
-                min_tariff_hour - timedelta(seconds=1),
-            )
-            for ts, state, _ in prior_vt:
-                if state is not None:
-                    cost_source_vt.setdefault(ts, max(state, 0.0))
-            for ts, state, _ in prior_nt:
-                if state is not None:
-                    cost_source_nt.setdefault(ts, max(state, 0.0))
-
-        costs_vt, costs_nt, costs_total = calculate_hourly_costs(
-            cost_source_vt,
-            cost_source_nt,
-            self._price_vt,
-            self._price_nt,
-            price_schedule=self._price_schedule,
-            to_local=dt_util.as_local,
-        )
-        currency = self._currency()
-        await self._async_write_external_statistic(
-            recorder,
-            cost_vt_stat_id,
-            f"ČEZ náklady VT {self._ean}",
-            costs_vt,
-            unit_of_measurement=currency,
-            unit_class=None,
-            force_write=force_write,
-            prefetched=prefetched,
-            known_empty=not has_cost_vt_stats,
-        )
-        await self._async_write_external_statistic(
-            recorder,
-            cost_nt_stat_id,
-            f"ČEZ náklady NT {self._ean}",
-            costs_nt,
-            unit_of_measurement=currency,
-            unit_class=None,
-            force_write=force_write,
-            prefetched=prefetched,
-            known_empty=not has_cost_nt_stats,
-        )
-        await self._async_write_external_statistic(
-            recorder,
-            cost_total_stat_id,
-            f"ČEZ celkové náklady {self._ean}",
-            costs_total,
-            unit_of_measurement=currency,
-            unit_class=None,
-            force_write=force_write,
-            prefetched=prefetched,
-            known_empty=not has_cost_total_stats,
-        )
-        self._latest_pnd_batch[STATISTIC_COST_VT] = dict(costs_vt)
-        self._latest_pnd_batch[STATISTIC_COST_NT] = dict(costs_nt)
-        self._latest_pnd_batch[STATISTIC_COST_TOTAL] = dict(costs_total)
+        if plan.cost_writes:
+            for item in plan.cost_writes:
+                self._write_prepared_stat(resolved_by_id.get(item.stat_id))
+            self._latest_pnd_batch.update(plan.cost_batch)
         return True
 
     async def async_recalculate_statistics(
@@ -2462,6 +3125,7 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             signals_data = (self.data or {}).get(DATA_SIGNALS)
             currency = self._currency()
+            price_schedule_snapshot = list(self._price_schedule)
             base_summary: dict[str, Any] = {
                 "ean": masked,
                 "is_production": self._is_production,
@@ -2471,13 +3135,6 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "end": end_utc.isoformat() if end_utc is not None else now.isoformat(),
                 "currency": currency,
             }
-
-            def _filter_batch(key: str) -> dict[datetime, float]:
-                return {
-                    ts: val
-                    for ts, val in self._latest_pnd_batch.get(key, {}).items()
-                    if ts >= start_utc and (end_utc is None or ts < end_utc)
-                }
 
             if self._is_production:
                 if recalculate_costs_only:
@@ -2492,17 +3149,33 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     prod_stat_id = self.statistic_id_for(STATISTIC_PRODUCTION)
                     prod_cost_id = self.statistic_id_for(STATISTIC_PRODUCTION_COST)
                     prefetch_start = start_utc - timedelta(hours=1)
-                    prefetched_map = await self._async_prefetch_stat_rows(
-                        recorder, {prod_stat_id, prod_cost_id}, prefetch_start
+                    raw_prefetched = await recorder.async_add_executor_job(
+                        statistics_during_period,
+                        self.hass,
+                        prefetch_start,
+                        None,
+                        {prod_stat_id, prod_cost_id},
+                        "hour",
+                        None,
+                        {"state", "sum"},
                     )
-                    hourly_prod = {
-                        ts: max(state, 0.0)
-                        for ts, state, _ in prefetched_map.get(prod_stat_id, [])
-                        if ts >= start_utc
-                        and (end_utc is None or ts < end_utc)
-                        and state is not None
-                    }
-                    if not hourly_prod:
+                    recalc_res = await self.hass.async_add_executor_job(
+                        functools.partial(
+                            _recalculate_production_costs_sync,
+                            ean=self._ean,
+                            prod_stat_id=prod_stat_id,
+                            prod_cost_id=prod_cost_id,
+                            raw_prefetched=raw_prefetched,
+                            start_utc=start_utc,
+                            end_utc=end_utc,
+                            price_production=self._price_production,
+                            price_schedule=price_schedule_snapshot,
+                            currency=currency,
+                            to_local=dt_util.as_local,
+                            dry_run=dry_run,
+                        )
+                    )
+                    if recalc_res is None:
                         _LOGGER.warning(
                             "Přepočet kompenzace pro %s: v zadaném období neexistují statistiky dodávky.",
                             masked,
@@ -2513,31 +3186,19 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "reason": "no_source_statistics",
                             "hours": 0,
                         }
-                    prod_costs = calculate_hourly_production_compensation(
-                        hourly_prod,
-                        self._price_production,
-                        price_schedule=self._price_schedule,
-                        to_local=dt_util.as_local,
-                    )
+                    summary_fields, prod_costs, prepared_write = recalc_res
                     summary = {
                         **base_summary,
                         "status": "preview" if dry_run else "completed",
-                        "hours": len(prod_costs),
-                        "production_kwh": round(sum(hourly_prod.values()), 3),
-                        "production_compensation": round(sum(prod_costs.values()), 2),
+                        **summary_fields,
                     }
                     if dry_run:
                         return summary
-                    prefetched = (prefetch_start, prefetched_map)
-                    await self._async_write_external_statistic(
-                        recorder,
-                        prod_cost_id,
-                        f"ČEZ kompenzace za dodávku {self._ean}",
-                        prod_costs,
-                        unit_of_measurement=currency,
-                        unit_class=None,
-                        prefetched=prefetched,
-                    )
+                    if prepared_write is not None:
+                        resolved = await self._async_resolve_missing_baselines(
+                            recorder, [prepared_write]
+                        )
+                        self._write_prepared_stat(resolved.get(prepared_write.stat_id))
                     self._latest_pnd_batch = {
                         STATISTIC_PRODUCTION_COST: dict(prod_costs),
                     }
@@ -2573,23 +3234,24 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self._async_update_monthly_consumption(signals_data)
                 if self.data is not None:
                     self.async_set_updated_data(self.data)
-                prod_batch = _filter_batch(STATISTIC_PRODUCTION)
-                prod_summary: dict[str, Any] = {
+                batch_summary = await self.hass.async_add_executor_job(
+                    functools.partial(
+                        _summarize_pnd_batch_sync,
+                        dict(self._latest_pnd_batch),
+                        start_utc,
+                        end_utc,
+                        is_production=True,
+                    )
+                )
+                return {
                     **base_summary,
                     "status": (
                         "completed"
-                        if (self._last_pnd_sync_ok or prod_batch)
+                        if (self._last_pnd_sync_ok or batch_summary["hours"] > 0)
                         else "failed"
                     ),
-                    "hours": len(prod_batch),
-                    "production_kwh": round(sum(prod_batch.values()), 3),
+                    **batch_summary,
                 }
-                if STATISTIC_PRODUCTION_COST in self._latest_pnd_batch:
-                    comp_batch = _filter_batch(STATISTIC_PRODUCTION_COST)
-                    prod_summary["production_compensation"] = round(
-                        sum(comp_batch.values()), 2
-                    )
-                return prod_summary
 
             if recalculate_costs_only:
                 if not self._enable_costs:
@@ -2607,26 +3269,37 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 cost_total_id = self.statistic_id_for(STATISTIC_COST_TOTAL)
 
                 prefetch_start = start_utc - timedelta(hours=1)
-                prefetched_map = await self._async_prefetch_stat_rows(
-                    recorder,
-                    {vt_stat_id, nt_stat_id, cost_vt_id, cost_nt_id, cost_total_id},
+                raw_prefetched = await recorder.async_add_executor_job(
+                    statistics_during_period,
+                    self.hass,
                     prefetch_start,
+                    None,
+                    {vt_stat_id, nt_stat_id, cost_vt_id, cost_nt_id, cost_total_id},
+                    "hour",
+                    None,
+                    {"state", "sum"},
                 )
-                hourly_vt = {
-                    ts: max(state, 0.0)
-                    for ts, state, _ in prefetched_map.get(vt_stat_id, [])
-                    if ts >= start_utc
-                    and (end_utc is None or ts < end_utc)
-                    and state is not None
-                }
-                hourly_nt = {
-                    ts: max(state, 0.0)
-                    for ts, state, _ in prefetched_map.get(nt_stat_id, [])
-                    if ts >= start_utc
-                    and (end_utc is None or ts < end_utc)
-                    and state is not None
-                }
-                if not hourly_vt and not hourly_nt:
+                recalc_cons = await self.hass.async_add_executor_job(
+                    functools.partial(
+                        _recalculate_consumption_costs_sync,
+                        ean=self._ean,
+                        vt_stat_id=vt_stat_id,
+                        nt_stat_id=nt_stat_id,
+                        cost_vt_id=cost_vt_id,
+                        cost_nt_id=cost_nt_id,
+                        cost_total_id=cost_total_id,
+                        raw_prefetched=raw_prefetched,
+                        start_utc=start_utc,
+                        end_utc=end_utc,
+                        price_vt=self._price_vt,
+                        price_nt=self._price_nt,
+                        price_schedule=price_schedule_snapshot,
+                        currency=currency,
+                        to_local=dt_util.as_local,
+                        dry_run=dry_run,
+                    )
+                )
+                if recalc_cons is None:
                     _LOGGER.warning(
                         "Přepočet nákladů pro %s: v zadaném období neexistují "
                         "statistiky VT/NT.",
@@ -2638,59 +3311,20 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "reason": "no_source_statistics",
                         "hours": 0,
                     }
-                costs_vt, costs_nt, costs_total = calculate_hourly_costs(
-                    hourly_vt,
-                    hourly_nt,
-                    self._price_vt,
-                    self._price_nt,
-                    price_schedule=self._price_schedule,
-                    to_local=dt_util.as_local,
-                )
+                summary_fields, cost_batch, prepared_writes = recalc_cons
                 summary = {
                     **base_summary,
                     "status": "preview" if dry_run else "completed",
-                    "hours": len(costs_total),
-                    "vt_kwh": round(sum(hourly_vt.values()), 3),
-                    "nt_kwh": round(sum(hourly_nt.values()), 3),
-                    "cost_vt": round(sum(costs_vt.values()), 2),
-                    "cost_nt": round(sum(costs_nt.values()), 2),
-                    "cost_total": round(sum(costs_total.values()), 2),
+                    **summary_fields,
                 }
                 if dry_run:
                     return summary
-                prefetched = (prefetch_start, prefetched_map)
-                await self._async_write_external_statistic(
-                    recorder,
-                    cost_vt_id,
-                    f"ČEZ náklady VT {self._ean}",
-                    costs_vt,
-                    unit_of_measurement=currency,
-                    unit_class=None,
-                    prefetched=prefetched,
+                resolved = await self._async_resolve_missing_baselines(
+                    recorder, prepared_writes
                 )
-                await self._async_write_external_statistic(
-                    recorder,
-                    cost_nt_id,
-                    f"ČEZ náklady NT {self._ean}",
-                    costs_nt,
-                    unit_of_measurement=currency,
-                    unit_class=None,
-                    prefetched=prefetched,
-                )
-                await self._async_write_external_statistic(
-                    recorder,
-                    cost_total_id,
-                    f"ČEZ celkové náklady {self._ean}",
-                    costs_total,
-                    unit_of_measurement=currency,
-                    unit_class=None,
-                    prefetched=prefetched,
-                )
-                self._latest_pnd_batch = {
-                    STATISTIC_COST_VT: dict(costs_vt),
-                    STATISTIC_COST_NT: dict(costs_nt),
-                    STATISTIC_COST_TOTAL: dict(costs_total),
-                }
+                for item in prepared_writes:
+                    self._write_prepared_stat(resolved.get(item.stat_id))
+                self._latest_pnd_batch = cost_batch
             else:
                 if dry_run:
                     existing = await self._async_read_stat_rows(
@@ -2716,37 +3350,24 @@ class CezDistribuceCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except CezInvalidCredentialsError as err:
                     raise ConfigEntryAuthFailed(str(err)) from err
                 await self._async_update_meter_estimate((self.data or {}).get(DATA_READINGS))
-                cons_batch = _filter_batch(STATISTIC_CONSUMPTION)
+                batch_summary = await self.hass.async_add_executor_job(
+                    functools.partial(
+                        _summarize_pnd_batch_sync,
+                        dict(self._latest_pnd_batch),
+                        start_utc,
+                        end_utc,
+                        is_production=False,
+                    )
+                )
                 summary = {
                     **base_summary,
                     "status": (
                         "completed"
-                        if (self._last_pnd_sync_ok or cons_batch)
+                        if (self._last_pnd_sync_ok or batch_summary["hours"] > 0)
                         else "failed"
                     ),
-                    "hours": len(cons_batch),
-                    "total_kwh": round(sum(cons_batch.values()), 3),
+                    **batch_summary,
                 }
-                if STATISTIC_CONSUMPTION_VT in self._latest_pnd_batch:
-                    summary["vt_kwh"] = round(
-                        sum(_filter_batch(STATISTIC_CONSUMPTION_VT).values()), 3
-                    )
-                if STATISTIC_CONSUMPTION_NT in self._latest_pnd_batch:
-                    summary["nt_kwh"] = round(
-                        sum(_filter_batch(STATISTIC_CONSUMPTION_NT).values()), 3
-                    )
-                if STATISTIC_COST_VT in self._latest_pnd_batch:
-                    summary["cost_vt"] = round(
-                        sum(_filter_batch(STATISTIC_COST_VT).values()), 2
-                    )
-                if STATISTIC_COST_NT in self._latest_pnd_batch:
-                    summary["cost_nt"] = round(
-                        sum(_filter_batch(STATISTIC_COST_NT).values()), 2
-                    )
-                if STATISTIC_COST_TOTAL in self._latest_pnd_batch:
-                    summary["cost_total"] = round(
-                        sum(_filter_batch(STATISTIC_COST_TOTAL).values()), 2
-                    )
 
             await self._async_update_monthly_consumption(signals_data)
             if self.data is not None:
